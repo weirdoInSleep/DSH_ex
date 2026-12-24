@@ -1,0 +1,705 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import { createOrganizationStore } from '../src/store.js'
+import { createOrganizationOrchestrator } from '../src/orchestrator.js'
+import { customProviderId } from '../src/contracts.js'
+
+function baseRespond({ text, employee }) {
+  const name = employee?.name || '员工'
+  if (text.includes('输出格式：')) {
+    return JSON.stringify({
+      tasks: [
+        { employeeId: 'emp-frontend', title: '实现登录页面', task: '实现登录页面与表单校验。' },
+        { employeeId: 'emp-backend', title: '实现登录接口', task: '实现登录接口与参数校验。' },
+      ],
+    })
+  }
+  if (text.includes('团队成员结果：')) {
+    return '团队已完成登录功能：前端页面与后端接口均完成，接口联调通过。'
+  }
+  if (text.includes('工单说明：')) return `${name} 已完成工单。`
+  const userLine = text.split('\n').find((line) => line.startsWith('用户消息：'))
+  return `${name} 已处理${userLine ? `：${userLine.slice('用户消息：'.length)}` : '任务'}`
+}
+
+function createHarness({
+  respond = baseRespond,
+  employees = {},
+  taskTimeoutMs = 0,
+  defaultPermissionPreset = null,
+} = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-org-orch-'))
+  const store = createOrganizationStore({ filePath: path.join(dir, 'data.json') })
+  for (const [id, patch] of Object.entries(employees)) {
+    store.saveEmployee({ id, ...patch })
+  }
+
+  const live = new Map()
+  const created = []
+  const resumed = []
+  const disposedSessions = []
+  const adapters = []
+  const modelSelections = []
+  const titles = []
+  const attached = []
+  const appliedPresets = []
+  let turnSequence = 0
+
+  const workspace = {
+    path: 'F:/weixin_app',
+    async attachSession(sessionId) {
+      attached.push(sessionId)
+    },
+  }
+
+  function createFakeAgent(options, isResume) {
+    const toolMap = new Map()
+    const sectionMap = new Map()
+    let currentModel = null
+    const turns = new Map()
+    let pending = Promise.resolve()
+    const agent = {
+      session: {
+        id: options.sessionId,
+        events: [],
+        snapshotEvents() {
+          return this.events
+        },
+      },
+      status: 'idle',
+      model: {
+        current: () => currentModel,
+        select(selection) {
+          currentModel = { ...selection }
+          modelSelections.push({ sessionId: options.sessionId, selection: { ...selection } })
+        },
+      },
+      _tools: toolMap,
+      _sections: sectionMap,
+      followup(message) {
+        if (agent.status === 'running') throw new Error('fake agent is already running')
+        agent.status = 'running'
+        const turn = (turns.get(agent) || 0) + 1
+        turns.set(agent, turn)
+        const employee = store.getRawState().employees.find((item) => item.sessionId === options.sessionId)
+        const text = message.content
+          .filter((block) => block.type === 'text')
+          .map((block) => block.text)
+          .join('\n')
+        const run = (async () => {
+          agent.session.events.push({ type: 'turn/start', data: { turn } })
+          agent.session.events.push({ type: 'user/message', data: message })
+          try {
+            const reply = await respond({ agent, employee, text, message })
+            agent.session.events.push({
+              type: 'assistant/message',
+              data: {
+                turn,
+                step: 1,
+                message: {
+                  role: 'assistant',
+                  content: [{ type: 'text', text: String(reply ?? '') }],
+                  source: { provider: 'fake', model: 'fake' },
+                },
+              },
+            })
+          } finally {
+            agent.session.events.push({ type: 'turn/end', data: { turn } })
+          }
+        })().finally(() => {
+          agent.status = 'idle'
+        })
+        pending = run
+        // Simulate an agent loop that records its failure; the orchestrator
+        // observes the rejection through whenIdle().
+        run.catch(() => {})
+      },
+      whenIdle() {
+        return pending
+      },
+      cancel() {
+        agent.cancelled = (agent.cancelled || 0) + 1
+      },
+    }
+    const setupCtx = {
+      tools: {
+        register(definition) {
+          toolMap.set(definition.name, definition)
+          return () => toolMap.delete(definition.name)
+        },
+      },
+      systemPrompt: {
+        section(definition) {
+          sectionMap.set(definition.name, definition)
+        },
+      },
+    }
+    options.setup?.(setupCtx, agent)
+    return agent
+  }
+
+  function insertAgent(options, isResume) {
+    if (live.has(options.sessionId)) {
+      throw new Error(`agent "${options.sessionId}" is already registered`)
+    }
+    const agent = createFakeAgent(options, isResume)
+    const handle = {
+      agent,
+      async dispose() {
+        live.delete(options.sessionId)
+        disposedSessions.push(options.sessionId)
+      },
+    }
+    live.set(options.sessionId, handle)
+    return handle
+  }
+
+  const ctx = {
+    agents: {
+      get: (id) => live.get(id)?.agent,
+      async create(options) {
+        created.push(options.sessionId)
+        return insertAgent(options, false)
+      },
+      async resume(options) {
+        resumed.push(options.resumeSessionId)
+        return insertAgent({
+          ...options,
+          sessionId: options.resumeSessionId,
+        }, true)
+      },
+    },
+    llm: {
+      registerAdapter(providers, adapter) {
+        const entry = { providers: [...providers], adapter, disposed: false }
+        adapters.push(entry)
+        const handle = () => {
+          entry.disposed = true
+        }
+        handle.replace = (next) => {
+          entry.providers = [...next]
+        }
+        return handle
+      },
+    },
+    sessionTitle: {
+      rename(session, title) {
+        titles.push({ sessionId: session.id, title })
+      },
+    },
+    permissionPresets: {
+      current: () => 'workspace-write',
+      set(session, preset) {
+        appliedPresets.push({ sessionId: session.id, preset })
+      },
+      catalog: () => ({
+        options: [
+          { value: 'workspace-write', name: '工作区写入' },
+          { value: 'danger-full-access', name: '完全权限' },
+        ],
+        defaultOptions: [
+          { value: 'workspace-write', name: '工作区写入' },
+          { value: 'danger-full-access', name: '完全权限' },
+        ],
+        defaultPreset: 'workspace-write',
+      }),
+    },
+    workspaceRegistry: {
+      list: () => [workspace],
+      resolveByPath: async () => workspace,
+      create: async () => workspace,
+    },
+  }
+
+  const orchestrator = createOrganizationOrchestrator({
+    ctx,
+    store,
+    projectId: 'ws-test',
+    workspacePath: workspace.path,
+    getProject: () => ({ defaultPermissionPreset }),
+    logger: { warn() {}, info() {}, error() {} },
+    taskTimeoutMs,
+  })
+  turnSequence += 0
+  return {
+    dir,
+    store,
+    ctx,
+    orchestrator,
+    live,
+    created,
+    resumed,
+    disposedSessions,
+    adapters,
+    modelSelections,
+    titles,
+    attached,
+    appliedPresets,
+    turnSequence,
+  }
+}
+
+async function waitJob(harness, jobId, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const job = harness.orchestrator.listJobs().find((candidate) => candidate.id === jobId)
+    if (job && (job.status === 'done' || job.status === 'failed')) return job
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  throw new Error(`job ${jobId} did not finish; jobs=${JSON.stringify(harness.orchestrator.listJobs())}`)
+}
+
+function chatMessages(harness, chatId) {
+  return harness.store.snapshot().chats.find((chat) => chat.id === chatId)?.messages || []
+}
+
+function cleanup(harness) {
+  return async () => {
+    await harness.orchestrator.dispose()
+    fs.rmSync(harness.dir, { recursive: true, force: true })
+  }
+}
+
+test('router plans, runs workers in parallel and posts only the formatted plan', async (t) => {
+  const h = createHarness()
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('group-main', '请团队完成登录功能')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  assert.deepEqual(finished.assigned.sort(), ['emp-backend', 'emp-frontend'])
+  assert.deepEqual(finished.taskTitles, ['实现登录页面', '实现登录接口'])
+
+  const frontend = h.store.getEmployee('emp-frontend')
+  const backend = h.store.getEmployee('emp-backend')
+  const router = h.store.getEmployee('emp-project-manager')
+  const ui = h.store.getEmployee('emp-ui-designer')
+  assert.ok(frontend.sessionId)
+  assert.ok(backend.sessionId)
+  assert.ok(router.sessionId)
+  assert.equal(ui.sessionId, null)
+  assert.equal(h.live.size, 3)
+
+  for (const sessionId of [frontend.sessionId, backend.sessionId]) {
+    const agent = h.live.get(sessionId).agent
+    assert.ok(agent._sections.get('organization:employee'), 'employee prompt section is registered')
+    assert.ok(agent._tools.get('team_delegate'), 'team_delegate tool is registered')
+    const section = agent._sections.get('organization:employee')
+    assert.equal(typeof section.text, 'function')
+    const prompt = section.text()
+    assert.match(prompt, /工作职责：/)
+    assert.match(prompt, /汇报上级：/)
+  }
+
+  assert.ok(h.titles.some((entry) => entry.sessionId === frontend.sessionId && entry.title.includes('前端开发')))
+  assert.ok(h.attached.includes(frontend.sessionId))
+  assert.ok(h.attached.includes(backend.sessionId))
+
+  const messages = chatMessages(h, 'group-main')
+  assert.equal(messages[0].role, 'user')
+  assert.equal(messages[0].text, '请团队完成登录功能')
+  const plan = messages.find((message) => message.kind === 'plan')
+  assert.ok(plan, 'a formatted plan notice is posted')
+  assert.match(plan.text, /任务分工（项目经理）/)
+  assert.match(plan.text, /前端开发 — 实现登录页面/)
+  assert.match(plan.text, /后端开发 — 实现登录接口/)
+  for (const message of messages) {
+    assert.ok(!message.text.includes('"tasks"'), 'router planning JSON must not leak into the chat')
+  }
+  const employeeTexts = messages.filter((message) => message.role === 'employee').map((message) => message.text)
+  assert.ok(employeeTexts.some((text) => text.includes('前端开发 已完成工单')))
+  assert.ok(employeeTexts.some((text) => text.includes('后端开发 已完成工单')))
+  assert.ok(employeeTexts.some((text) => text.includes('团队已完成登录功能')), 'router synthesis is posted')
+  assert.ok(!employeeTexts.includes(''), 'no empty employee replies')
+})
+
+test('explicit @mention targets only the mentioned employee', async (t) => {
+  const h = createHarness()
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('group-main', '@前端开发 请检查按钮样式')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  assert.deepEqual(finished.assigned, ['emp-frontend'])
+  assert.deepEqual(finished.taskTitles, ['@前端开发 请检查按钮样式'])
+  assert.ok(h.store.getEmployee('emp-frontend').sessionId)
+  assert.equal(h.store.getEmployee('emp-project-manager').sessionId, null)
+  assert.equal(h.live.size, 1)
+
+  const messages = chatMessages(h, 'group-main')
+  assert.equal(messages.length, 2)
+  assert.equal(messages[0].role, 'user')
+  assert.equal(messages[1].role, 'employee')
+  assert.ok(messages[1].text.includes('前端开发 已处理：@前端开发 请检查按钮样式'))
+})
+
+test('direct message runs only the employee behind the DM', async (t) => {
+  const h = createHarness()
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-product-manager', '请写一份需求提纲')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  assert.deepEqual(finished.assigned, ['emp-product-manager'])
+  assert.ok(h.store.getEmployee('emp-product-manager').sessionId)
+  assert.equal(h.live.size, 1)
+
+  const messages = chatMessages(h, 'dm-emp-product-manager')
+  assert.equal(messages.length, 2)
+  assert.equal(messages[1].role, 'employee')
+  assert.equal(messages[1].senderId, 'emp-product-manager')
+  assert.ok(messages[1].text.includes('产品经理 已处理：请写一份需求提纲'))
+})
+
+test('invalid router JSON falls back to a direct reply without leaking the plan attempt', async (t) => {
+  const h = createHarness({
+    respond({ text, employee }) {
+      if (employee?.id === 'emp-project-manager' && text.includes('输出格式：')) {
+        return '我暂时无法拆解任务，直接回答用户。'
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('group-main', '你好，介绍一下团队')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  assert.deepEqual(finished.assigned, ['emp-project-manager'])
+  assert.deepEqual(finished.taskTitles, ['你好，介绍一下团队'])
+  const messages = chatMessages(h, 'group-main')
+  assert.equal(messages.length, 2)
+  assert.equal(messages[1].role, 'employee')
+  assert.ok(messages[1].text.includes('项目经理 已处理：你好，介绍一下团队'))
+  assert.ok(!messages.some((message) => message.kind === 'plan'))
+})
+
+test('team_delegate runs a nested worker even when the caller has a custom API key', async (t) => {
+  const h = createHarness({
+    employees: {
+      'emp-frontend': {
+        apiKey: 'sk-test-frontend',
+        model: 'frontend-model',
+        orgPermissions: { delegation: 'custom', delegateTo: ['emp-backend'], chatVisibility: 'all' },
+      },
+    },
+    respond({ agent, employee, text }) {
+      if (employee?.id === 'emp-frontend') {
+        const tool = agent._tools.get('team_delegate')
+        assert.ok(tool, 'team_delegate is available to the employee')
+        const result = tool.execute(
+          {
+            employeeId: 'emp-backend',
+            title: '提供接口字段',
+            task: '请给出登录接口的字段定义。',
+          },
+          { agent },
+        )
+        return result.then((value) => (value.ok
+          ? `前端完成，后端返回：${value.result}`
+          : `委派失败：${value.error}`))
+      }
+      if (employee?.id === 'emp-backend' && text.includes('请直接完成你负责的部分')) {
+        return '后端接口字段：username, password'
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+  h.orchestrator.employeeSaved('emp-frontend')
+
+  const job = h.orchestrator.dispatch('dm-emp-frontend', '请完成登录页并确认接口字段')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  assert.ok(h.store.getEmployee('emp-backend').sessionId, 'nested backend session is created')
+
+  assert.equal(h.adapters.length, 1)
+  const frontendProvider = customProviderId('ws-test', 'emp-frontend')
+  assert.deepEqual(h.adapters[0].providers, [frontendProvider])
+  const frontendSession = h.store.getEmployee('emp-frontend').sessionId
+  const frontendSelection = h.modelSelections.find((entry) => entry.sessionId === frontendSession)
+  assert.deepEqual(frontendSelection.selection, {
+    provider: frontendProvider,
+    model: 'frontend-model',
+  })
+  assert.equal('reasoningEffort' in frontendSelection.selection, false)
+
+  const messages = chatMessages(h, 'dm-emp-frontend')
+  const texts = messages.map((message) => message.text)
+  assert.ok(texts.some((text) => text.includes('后端接口字段：username, password')))
+  assert.ok(texts.some((text) => text.includes('前端完成，后端返回：后端接口字段')))
+  const frontendReply = messages.find((message) => message.role === 'employee' && message.senderId === 'emp-frontend')
+  assert.ok(frontendReply)
+  assert.equal(messages.at(-1).senderId, 'emp-frontend')
+})
+
+test('employee depth=0 blocks nested delegation and reports the limit as a tool error', async (t) => {
+  const h = createHarness({
+    employees: {
+      'emp-frontend': {
+        subagentDepth: 0,
+        orgPermissions: { delegation: 'custom', delegateTo: ['emp-backend'], chatVisibility: 'all' },
+      },
+    },
+    respond({ agent, employee, text }) {
+      if (employee?.id === 'emp-frontend') {
+        const tool = agent._tools.get('team_delegate')
+        return tool.execute(
+          { employeeId: 'emp-backend', title: '接口', task: '给出接口定义。' },
+          { agent },
+        ).then((value) => (value.ok ? '意外成功' : `委派失败：${value.error}`))
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-frontend', '请自己完成')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  assert.equal(h.store.getEmployee('emp-backend').sessionId, null)
+  const reply = chatMessages(h, 'dm-emp-frontend')
+    .find((message) => message.role === 'employee' && message.senderId === 'emp-frontend')
+  assert.ok(reply)
+  assert.match(reply.text, /委派失败：已达到 前端开发 的子任务深度上限。/)
+})
+
+test('employee subagentCount limits how many direct children one turn can delegate to', async (t) => {
+  const h = createHarness({
+    employees: {
+      'emp-frontend': {
+        subagentDepth: 2,
+        subagentCount: 1,
+        orgPermissions: {
+          delegation: 'custom',
+          delegateTo: ['emp-backend', 'emp-ui-designer'],
+          chatVisibility: 'all',
+        },
+      },
+    },
+    respond({ agent, employee, text }) {
+      if (employee?.id === 'emp-frontend') {
+        const tool = agent._tools.get('team_delegate')
+        return tool.execute(
+          { employeeId: 'emp-backend', title: '接口', task: '给出接口定义。' },
+          { agent },
+        ).then((first) => tool.execute(
+          { employeeId: 'emp-ui-designer', title: '样式', task: '给出按钮样式。' },
+          { agent },
+        ).then((second) => JSON.stringify({ first, second })))
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-frontend', '请自己完成')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  const reply = chatMessages(h, 'dm-emp-frontend')
+    .find((message) => message.role === 'employee' && message.senderId === 'emp-frontend')
+  assert.ok(reply)
+  const delegated = JSON.parse(reply.text)
+  assert.equal(delegated.first.ok, true)
+  assert.equal(delegated.second.ok, false)
+  assert.match(delegated.second.error, /已达到 前端开发 的子任务数量上限（1）。/)
+  assert.ok(h.store.getEmployee('emp-backend').sessionId)
+  assert.equal(h.store.getEmployee('emp-ui-designer').sessionId, null)
+})
+
+test('a worker failure is posted as a system error and the mention job still completes', async (t) => {
+  const h = createHarness({
+    respond({ employee, text }) {
+      if (employee?.id === 'emp-frontend') throw new Error('模型调用失败')
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('group-main', '@前端开发 请检查按钮样式')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  const messages = chatMessages(h, 'group-main')
+  const error = messages.find((message) => message.kind === 'error')
+  assert.ok(error)
+  assert.match(error.text, /前端开发 回复失败：模型调用失败/)
+  assert.equal(messages.at(-1).role, 'system')
+})
+
+test('openEmployee resumes a cold session and isEmployeeBusy reflects activity', async (t) => {
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  let entered
+  const arrived = new Promise((resolve) => {
+    entered = resolve
+  })
+  const h = createHarness({
+    respond({ employee, text }) {
+      if (employee?.id === 'emp-backend' && text.includes('用户消息：等待')) {
+        entered()
+        return gate.then(() => '等待完成')
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const opened = await h.orchestrator.openEmployee('emp-backend')
+  assert.ok(opened.sessionId)
+  assert.deepEqual(h.created, [opened.sessionId])
+  assert.equal(h.orchestrator.isEmployeeBusy('emp-backend'), false)
+
+  // Simulate a plugin reload: a fresh orchestrator must resume the persisted
+  // session id instead of creating a new DSH session.
+  await h.orchestrator.dispose()
+  const reloaded = createOrganizationOrchestrator({
+    ctx: h.ctx,
+    store: h.store,
+    projectId: 'ws-test',
+    workspacePath: 'F:/weixin_app',
+    getProject: () => ({ defaultPermissionPreset: null }),
+    logger: { warn() {}, info() {}, error() {} },
+    taskTimeoutMs: 0,
+  })
+  try {
+    const job = reloaded.dispatch('dm-emp-backend', '等待')
+    await arrived
+    assert.equal(reloaded.isEmployeeBusy('emp-backend'), true)
+    release()
+    const finished = await waitJob({ orchestrator: reloaded }, job.id)
+    assert.equal(finished.status, 'done')
+    assert.deepEqual(h.resumed, [opened.sessionId])
+    assert.equal(reloaded.isEmployeeBusy('emp-backend'), false)
+    assert.equal(h.store.getEmployee('emp-backend').sessionId, opened.sessionId)
+  } finally {
+    await reloaded.dispose()
+  }
+})
+
+test('new employee sessions inherit the project DSH preset and resumed sessions keep theirs', async (t) => {
+  const h = createHarness({
+    defaultPermissionPreset: 'danger-full-access',
+    employees: {
+      'emp-frontend': { permissionPreset: 'workspace-write' },
+    },
+  })
+  t.after(cleanup(h))
+
+  const first = h.orchestrator.dispatch('dm-emp-product-manager', '测试权限初始化')
+  const firstDone = await waitJob(h, first.id)
+  assert.equal(firstDone.status, 'done')
+  const productSession = h.store.getEmployee('emp-product-manager').sessionId
+  assert.deepEqual(h.appliedPresets, [{ sessionId: productSession, preset: 'danger-full-access' }])
+
+  const second = h.orchestrator.dispatch('dm-emp-frontend', '测试员工权限覆盖')
+  const secondDone = await waitJob(h, second.id)
+  assert.equal(secondDone.status, 'done')
+  const frontendSession = h.store.getEmployee('emp-frontend').sessionId
+  assert.deepEqual(h.appliedPresets.at(-1), { sessionId: frontendSession, preset: 'workspace-write' })
+  assert.equal(h.appliedPresets.length, 2)
+
+  const appliedBeforeResume = h.appliedPresets.length
+  await h.orchestrator.dispose()
+  const reloaded = createOrganizationOrchestrator({
+    ctx: h.ctx,
+    store: h.store,
+    projectId: 'ws-test',
+    workspacePath: 'F:/weixin_app',
+    getProject: () => ({ defaultPermissionPreset: 'danger-full-access' }),
+    logger: { warn() {}, info() {}, error() {} },
+    taskTimeoutMs: 0,
+  })
+  try {
+    const reopened = await reloaded.openEmployee('emp-product-manager')
+    assert.equal(reopened.sessionId, productSession)
+    assert.equal(h.appliedPresets.length, appliedBeforeResume, 'resume must not reset a session permission')
+  } finally {
+    await reloaded.dispose()
+  }
+})
+
+test('reports delegation allows direct reports but rejects indirect reports', async (t) => {
+  const h = createHarness({
+    employees: {
+      'emp-project-manager': {
+        orgPermissions: { delegation: 'reports', delegateTo: [], chatVisibility: 'all' },
+      },
+    },
+    respond({ agent, employee, text }) {
+      if (employee?.id === 'emp-project-manager') {
+        const tool = agent._tools.get('team_delegate')
+        return tool.execute(
+          { employeeId: 'emp-product-manager', title: '需求拆解', task: '请拆解这个需求。' },
+          { agent },
+        ).then((first) => tool.execute(
+          { employeeId: 'emp-frontend', title: '直接实现', task: '请直接实现。' },
+          { agent },
+        ).then((second) => JSON.stringify({ first, second })))
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-project-manager', '请安排工作')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  const reply = chatMessages(h, 'dm-emp-project-manager')
+    .find((message) => message.role === 'employee' && message.senderId === 'emp-project-manager')
+  assert.ok(reply)
+  const delegated = JSON.parse(reply.text)
+  assert.equal(delegated.first.ok, true)
+  assert.equal(delegated.second.ok, false)
+  assert.match(delegated.second.error, /不允许向 前端开发 派活/)
+  assert.equal(h.store.getEmployee('emp-frontend').sessionId, null)
+})
+
+test('@所有人 only targets employees allowed to access the group chat', async (t) => {
+  const h = createHarness({
+    employees: {
+      'emp-project-manager': {
+        orgPermissions: { delegation: 'none', delegateTo: [], chatVisibility: 'own' },
+      },
+      'emp-product-manager': {
+        orgPermissions: { delegation: 'none', delegateTo: [], chatVisibility: 'own' },
+      },
+      'emp-ui-designer': {
+        orgPermissions: { delegation: 'none', delegateTo: [], chatVisibility: 'own' },
+      },
+      'emp-operations': {
+        orgPermissions: { delegation: 'none', delegateTo: [], chatVisibility: 'own' },
+      },
+      'emp-frontend': {
+        orgPermissions: { delegation: 'none', delegateTo: [], chatVisibility: 'own' },
+      },
+      'emp-backend': {
+        orgPermissions: { delegation: 'none', delegateTo: [], chatVisibility: 'groups' },
+      },
+    },
+  })
+  t.after(cleanup(h))
+  const group = h.store.saveGroup({
+    name: '受限小组',
+    memberIds: ['emp-frontend', 'emp-backend'],
+  })
+
+  const job = h.orchestrator.dispatch(group.id, '@所有人 请报一下状态')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  assert.deepEqual(finished.assigned, ['emp-backend'])
+  assert.equal(h.store.getEmployee('emp-backend').sessionId !== null, true)
+  assert.equal(h.store.getEmployee('emp-frontend').sessionId, null)
+  assert.equal(h.store.getEmployee('emp-project-manager').sessionId, null)
+  assert.equal(h.store.getEmployee('emp-product-manager').sessionId, null)
+
+  assert.throws(
+    () => h.orchestrator.dispatch(group.id, '@前端开发 你好'),
+    (error) => error.status === 403 && /没有该群聊的访问权限/.test(error.message),
+  )
+})

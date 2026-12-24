@@ -1,0 +1,3 @@
+- insert:
+    - id: local-organization
+      name: '@local/dsh-organization'
