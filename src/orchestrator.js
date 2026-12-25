@@ -25,6 +25,8 @@ const MAX_ERROR_CHARS = 1000
 const EMPLOYEE_PROMPT_ORDER = 900
 const TEAM_DELEGATE = 'team_delegate'
 const DEFAULT_TASK_TIMEOUT_MS = 10 * 60 * 1000
+const ACK_TIMEOUT_MS = 10 * 1000
+const ACK_MAX_CHARS = 800
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== ''
@@ -124,6 +126,8 @@ export function createOrganizationOrchestrator({
   const contexts = new Map()
   /** @type {Map<string, Promise<unknown>>} */
   const employeeQueues = new Map()
+  /** @type {Map<string, Promise<unknown>>} */
+  const ackQueues = new Map()
   /** @type {Map<string, object>} */
   const queuedPlans = new Map()
   /** @type {Map<string, number>} */
@@ -335,18 +339,22 @@ export function createOrganizationOrchestrator({
     }
   }
 
-  function enqueueForEmployee(employeeId, work) {
-    const previous = employeeQueues.get(employeeId) || Promise.resolve()
+  function enqueueSerialized(queueMap, key, work) {
+    const previous = queueMap.get(key) || Promise.resolve()
     const next = previous.then(work, work)
     const settled = next.then(
       () => undefined,
       () => undefined,
     )
-    employeeQueues.set(employeeId, settled)
+    queueMap.set(key, settled)
     settled.then(() => {
-      if (employeeQueues.get(employeeId) === settled) employeeQueues.delete(employeeId)
+      if (queueMap.get(key) === settled) queueMap.delete(key)
     })
     return next
+  }
+
+  function enqueueForEmployee(employeeId, work) {
+    return enqueueSerialized(employeeQueues, employeeId, work)
   }
 
   async function resolveWorkspacePath() {
@@ -664,12 +672,22 @@ export function createOrganizationOrchestrator({
     }
   }
 
-  function transcriptFor(chatId, excludeMessageId) {
+  function transcriptForMessage(chatId, messageId) {
     const chat = store.getChat(chatId)
     if (!chat || !Array.isArray(chat.messages)) return ''
-    const messages = chat.messages
-      .filter((message) => message.id !== excludeMessageId)
-      .slice(-MAX_TRANSCRIPT_MESSAGES)
+    const start = chat.messages.findIndex((message) => message.id === messageId)
+    if (start === -1) return ''
+    let end = chat.messages.length
+    for (let index = start + 1; index < chat.messages.length; index += 1) {
+      if (chat.messages[index].role === 'user') {
+        end = index
+        break
+      }
+    }
+    const messages = [
+      ...chat.messages.slice(0, start),
+      ...chat.messages.slice(start + 1, end),
+    ].slice(-MAX_TRANSCRIPT_MESSAGES)
     if (messages.length === 0) return ''
 
     const lines = []
@@ -693,6 +711,141 @@ export function createOrganizationOrchestrator({
     const sections = []
     if (transcript) sections.push(`最近的聊天记录（供理解上下文，最新消息见下）：\n${transcript}`)
     return sections.join('\n\n')
+  }
+
+  function ackTargetsFor(chat, plan) {
+    if (plan.mode === 'dm') {
+      const employee = store.getEmployee(chat.employeeId)
+      return { employees: employee ? [employee] : [], coordinator: false, allMention: false }
+    }
+    if (plan.mode === 'router' || plan.allMention) {
+      const router = pickGroupRouter(chat)
+      return {
+        employees: router ? [router] : [],
+        coordinator: true,
+        allMention: Boolean(plan.allMention),
+      }
+    }
+    const employees = plan.employeeIds
+      .map((id) => store.getEmployee(id))
+      .filter((employee) => employee && chatAccessAllowed(employee, chat))
+    return { employees, coordinator: false, allMention: false }
+  }
+
+  function ackPromptFor(employee, chat, plan, transcript, coordinator, allMention) {
+    const team = store.getRawState().team
+    const system = [
+      `你是团队「${team.name}」的 AI 员工「${employee.name}」${employee.role ? `，担任${employee.role}` : ''}。`,
+      `工作职责：${employee.duties || '围绕团队目标完成自己的本职工作。'}`,
+      `工作范围：${employee.scope || '处理与你角色相关的任务，不越权替其他角色做决定。'}`,
+      '你只需要立刻回复一条简短的收到确认，不执行任务、不调用工具、不编造已经完成的结果。',
+    ].join('\n')
+
+    const colleagues = coordinator
+      ? `可协调的团队成员（按分工选择，不必全部安排）：\n${eligibleGroupEmployees(chat)
+          .map((item) => `- ${item.name}（${item.role || '员工'}）：${truncate(item.duties || '未填写职责', 80)}`)
+          .join('\n')}`
+      : ''
+    const role = coordinator
+      ? allMention
+        ? '用户 @了全体成员。你是本次协作的协调人，请确认收到，并说明你将如何组织全体成员响应。'
+        : '你是本次协作的协调人，将由你拆解需求并安排团队成员处理。'
+      : '请以你的角色确认收到。'
+    const input = [
+      chat.kind === 'dm' ? '场景：用户正在与你私聊。' : `场景：用户在工作群「${chat.name}」中发来消息。`,
+      transcript ? `最近的聊天记录（供理解上下文）：\n${transcript}` : '',
+      colleagues,
+      role,
+      `用户最新消息：${plan.userText}`,
+      '请立刻输出一条简短的收到确认，必须满足：',
+      '1. 第一句先明确写出「需求明确」或「需求需确认」；不明确时指出最多 1-2 个关键缺口，可以直接向用户提问。',
+      `2. 说明你接下来准备做什么${coordinator ? '、准备安排哪些同事' : ''}；如果不明确，说明你会先按什么假设推进，或请用户补充。`,
+      '3. 只做确认，不执行任务、不给出最终结果、不承诺已经完成。',
+      '4. 中文纯文本，不超过 120 字，不使用 Markdown 标题、列表、加粗或代码块。只输出这条确认内容。',
+    ].filter(Boolean).join('\n')
+    return { system, input }
+  }
+
+  function fallbackAckText(coordinator, allMention) {
+    if (coordinator) {
+      return allMention
+        ? '收到，已通知全体成员响应；我先确认需求并组织处理，稍后汇总结果。'
+        : '收到，我先确认需求并安排团队处理，稍后汇总结果。'
+    }
+    return '收到，我先确认需求并开始处理，稍后给出结果。'
+  }
+
+  async function requestAckReply(employee, system, input) {
+    if (!ctx.llm || typeof ctx.llm.stream !== 'function') {
+      throw new Error('LLM 服务不可用')
+    }
+    const controller = new AbortController()
+    let timer
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort()
+        reject(new Error(`确认回复生成超时（超过 ${Math.round(ACK_TIMEOUT_MS / 1000)} 秒）。`))
+      }, ACK_TIMEOUT_MS)
+      timer.unref?.()
+    })
+    const collect = (async () => {
+      let text = ''
+      for await (const chunk of ctx.llm.stream({
+        ...modelSelectionFor(employee),
+        system,
+        messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
+        signal: controller.signal,
+      })) {
+        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+          text += chunk.text
+        } else if (chunk?.type === 'finish') {
+          const kind = chunk.reason?.kind
+          if (kind === 'error' || kind === 'aborted') {
+            throw new Error(chunk.reason?.failure?.message || '确认回复生成失败')
+          }
+        }
+      }
+      return text
+    })()
+    try {
+      const text = (await Promise.race([collect, timeout])).trim()
+      if (!text) throw new Error('确认回复为空')
+      return text
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  function generateAckBatch(chat, plan, jobId) {
+    return enqueueSerialized(ackQueues, chat.id, async () => {
+      const currentChat = store.getChat(chat.id)
+      if (!currentChat) return
+      const targets = ackTargetsFor(currentChat, plan)
+      if (targets.employees.length === 0) return
+      const transcript = transcriptForMessage(currentChat.id, plan.userMessageId)
+      const replies = await Promise.all(targets.employees.map(async (employee) => {
+        try {
+          const { system, input } = ackPromptFor(
+            employee,
+            currentChat,
+            plan,
+            transcript,
+            targets.coordinator,
+            targets.allMention,
+          )
+          return { employee, text: await requestAckReply(employee, system, input) }
+        } catch (error) {
+          log('warn', `生成确认回复失败（${employee.name}）：${errorMessage(error)}`)
+          return { employee, text: fallbackAckText(targets.coordinator, targets.allMention) }
+        }
+      }))
+      if (disposed || !store.getChat(currentChat.id)) return
+      for (const { employee, text } of replies) {
+        const latest = store.getEmployee(employee.id)
+        if (!latest || !chatAccessAllowed(latest, currentChat)) continue
+        postEmployeeReply(currentChat.id, latest, truncate(text, ACK_MAX_CHARS), jobId, 'ack')
+      }
+    })
   }
 
   function directPrompt(employee, chat, userText, transcript, header) {
@@ -793,7 +946,7 @@ export function createOrganizationOrchestrator({
     if (!router) throw new OrgError('团队中还没有可用的 AI 员工。', 400, 'ORG_EMPTY_TEAM')
 
     const userText = plan.userText
-    const transcript = transcriptFor(chat.id, plan.userMessageId)
+    const transcript = transcriptForMessage(chat.id, plan.userMessageId)
     const members = eligibleGroupEmployees(chat)
     const roster = members
       .map((employee) => {
@@ -913,7 +1066,7 @@ export function createOrganizationOrchestrator({
   }
 
   async function runMentionJob(job, chat, plan, runtime) {
-    const transcript = transcriptFor(chat.id, plan.userMessageId)
+    const transcript = transcriptForMessage(chat.id, plan.userMessageId)
     const targets = plan.employeeIds
       .map((id) => store.getEmployee(id))
       .filter((employee) => employee && chatAccessAllowed(employee, chat))
@@ -947,7 +1100,7 @@ export function createOrganizationOrchestrator({
   async function runDmJob(job, chat, plan, runtime) {
     const employee = store.getEmployee(chat.employeeId)
     if (!employee) throw new OrgError('该私聊对应的员工已不存在。', 404, 'ORG_EMPLOYEE_GONE')
-    const transcript = transcriptFor(chat.id, plan.userMessageId)
+    const transcript = transcriptForMessage(chat.id, plan.userMessageId)
     job.assigned = [employee.id]
     job.taskTitles = [compactTitle(plan.userText)]
     const prompt = directPrompt(employee, chat, plan.userText, transcript, '用户消息')
@@ -994,6 +1147,7 @@ export function createOrganizationOrchestrator({
         job.status = 'running'
         try {
           if (!plan) throw new OrgError('任务调度信息丢失。', 500, 'ORG_PLAN_MISSING')
+          await plan.ack
           await executeJob(job, plan)
           job.status = 'done'
         } catch (error) {
@@ -1071,7 +1225,7 @@ export function createOrganizationOrchestrator({
         }
         plan = { mode: 'mentions', employeeIds: mentions.map((employee) => employee.id) }
       } else if (allMention) {
-        plan = { mode: 'mentions', employeeIds: eligible.map((employee) => employee.id) }
+        plan = { mode: 'mentions', employeeIds: eligible.map((employee) => employee.id), allMention: true }
       } else {
         plan = { mode: 'router' }
       }
@@ -1088,9 +1242,21 @@ export function createOrganizationOrchestrator({
     }
     plan.userText = created.text
     plan.userMessageId = created.id
+    if (plan.mode === 'dm') {
+      job.assigned = [chat.employeeId]
+      job.taskTitles = [compactTitle(created.text)]
+    } else if (plan.mode === 'mentions') {
+      job.assigned = [...plan.employeeIds]
+      job.taskTitles = [compactTitle(created.text)]
+    } else {
+      job.taskTitles = [compactTitle(created.text)]
+    }
     queuedPlans.set(job.id, plan)
     jobs.push(job)
     trimJobs()
+    plan.ack = generateAckBatch(chat, plan, job.id).catch((error) => {
+      log('warn', `发送确认回复失败：${errorMessage(error)}`)
+    })
     void pumpQueue()
     return clone(job)
   }

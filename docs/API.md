@@ -191,9 +191,24 @@ Body: `{ "sessionId": "…", "id": "…" }`. DMs cannot be deleted
 
 Body: `{ "sessionId": "…", "chatId": "…", "text": "…" }` → `{ "ok": true, "job": { … } }`.
 
-- The user message is appended before returning; the orchestrator runs
-  asynchronously and appends employee/system messages. The browser polls
-  `state` while jobs are active.
+- The user message is appended and a FIFO job is queued before returning; the
+  orchestrator runs asynchronously and appends acknowledgement, employee and
+  system messages. The browser polls `state` while jobs are active.
+- Every dispatched message first gets an immediate acknowledgement: the DM
+  employee, each explicitly mentioned eligible employee, or the group router
+  once for router-mode messages and `@所有人`. The acknowledgement is an
+  employee message with `kind: "ack"` and the job's `jobId`, saying whether the
+  request is clear and what the employee will do. It is generated outside the
+  employee's serial task queue and appended before the job's own work starts;
+  acknowledgements are ordered per chat, so queued messages are acknowledged
+  immediately even while an earlier job is still running.
+- Acknowledgement generation uses a lightweight `ctx.llm.stream` call with the
+  employee's model route (including a custom provider route), a 10-second
+  timeout and an 800-character cap. A failed or timed-out call falls back to a
+  deterministic acknowledgement and never blocks the job.
+- A job's prompt transcript includes the conversation before its user message
+  and the messages between that user message and the next user message, so
+  later queued messages do not leak into earlier jobs.
 - `text` must be a non-empty trimmed string of at most 4000 characters.
 - Group chat pre-checks: when the group has no employee eligible under
   `chatVisibility`, `400 ORG_EMPTY_GROUP` (`该群聊没有具备访问权限的 AI 员工，请检查群成员或群聊可见范围。`);
@@ -256,7 +271,7 @@ from the workspace registry on each request.
 - **Chat**: `{ id, kind: "group" | "dm", name, description?, memberIds,
   messages, employeeId? (dm), createdAt, updatedAt }`.
 - **Message**: `{ id, role: "user" | "employee" | "system", senderId?,
-  senderName?, text, at, kind?: "notice" | "plan" | "reply" | "error",
+  senderName?, text, at, kind?: "notice" | "plan" | "reply" | "error" | "ack",
   jobId? }`. A chat keeps its most recent 400 messages.
 - **Seeded organization**: six employees — 项目经理
   (`emp-project-manager`, root router), 产品经理 (`emp-product-manager`),
@@ -355,6 +370,14 @@ independent of DSH execution permissions.
   is appended to the chat, then the router posts one synthesis. Only the
   top-level user message selects direct `@mention` dispatch; mentions inside
   an AI reply do not fan out on their own.
+- Before any work starts, every dispatched message gets an immediate
+  acknowledgement from its responsible employee: the DM employee, each
+  explicitly mentioned eligible employee, or the group router once as
+  coordinator for router-mode messages and `@所有人`. Acknowledgements are
+  generated with a separate lightweight LLM call (same employee model route),
+  ordered per chat, and appended with `kind: "ack"`; a generated job waits for
+  its acknowledgement, then runs. Queued messages are acknowledged immediately
+  while the job queue itself remains FIFO.
 - The router is the team's `routerEmployeeId` when that employee is eligible;
   otherwise the first eligible root, otherwise the first eligible employee.
   Groups without eligible employees cannot be dispatched into.
@@ -370,10 +393,10 @@ independent of DSH execution permissions.
   profile's default DSH route. The adapter streams the normal DSH
   `StreamChunk` protocol (tool calls included) so the employee's own DSH
   session can use tools, including `team_delegate`.
-- Jobs are held per project runtime in insertion order; completed jobs are
-  trimmed to keep at most 24. Within one employee, tasks run serially;
-  different employees run in parallel. Busy targets are rejected with
-  `409 ORG_EMPLOYEE_BUSY`.
+- Jobs are held per project runtime in insertion order and run one at a time
+  (global FIFO); completed jobs are trimmed to keep at most 24. Within one
+  router job, workers run in parallel; within one employee, tasks run serially.
+  Busy targets are rejected with `409 ORG_EMPLOYEE_BUSY`.
 
 ## Limits
 
@@ -381,7 +404,8 @@ independent of DSH execution permissions.
 employee name 60, role 40, duties/scope 4000, group name 60, group description
 300, team description 500, message 4000, chat history 400, jobs 24, router
 tasks 8, permission preset name 120, subagent depth 5, subagent count 12,
-delegation total per job 24, watchdog 10 minutes.
+delegation total per job 24, watchdog 10 minutes, acknowledgement timeout
+10 seconds and acknowledgement length 800 characters.
 
 ## Browser contract
 

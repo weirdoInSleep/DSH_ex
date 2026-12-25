@@ -26,8 +26,13 @@ function baseRespond({ text, employee }) {
   return `${name} 已处理${userLine ? `：${userLine.slice('用户消息：'.length)}` : '任务'}`
 }
 
+function defaultAckRespond() {
+  return '需求明确。我准备先确认任务要点并开始处理。'
+}
+
 function createHarness({
   respond = baseRespond,
+  ackRespond = defaultAckRespond,
   employees = {},
   taskTimeoutMs = 0,
   defaultPermissionPreset = null,
@@ -43,6 +48,7 @@ function createHarness({
   const resumed = []
   const disposedSessions = []
   const adapters = []
+  const ackRequests = []
   const modelSelections = []
   const titles = []
   const attached = []
@@ -185,6 +191,12 @@ function createHarness({
         }
         return handle
       },
+      async *stream(options) {
+        ackRequests.push(options)
+        const text = await ackRespond(options)
+        yield { type: 'text-delta', index: 0, text: String(text ?? '') }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
     },
     sessionTitle: {
       rename(session, title) {
@@ -235,6 +247,7 @@ function createHarness({
     resumed,
     disposedSessions,
     adapters,
+    ackRequests,
     modelSelections,
     titles,
     attached,
@@ -251,6 +264,15 @@ async function waitJob(harness, jobId, timeoutMs = 5000) {
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
   throw new Error(`job ${jobId} did not finish; jobs=${JSON.stringify(harness.orchestrator.listJobs())}`)
+}
+
+async function waitFor(predicate, message, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  throw new Error(`timed out waiting for ${message}`)
 }
 
 function chatMessages(harness, chatId) {
@@ -302,8 +324,13 @@ test('router plans, runs workers in parallel and posts only the formatted plan',
   const messages = chatMessages(h, 'group-main')
   assert.equal(messages[0].role, 'user')
   assert.equal(messages[0].text, '请团队完成登录功能')
+  const ack = messages.find((message) => message.kind === 'ack')
+  assert.ok(ack, 'router acknowledges the message before planning')
+  assert.equal(ack.senderId, 'emp-project-manager')
+  assert.match(ack.text, /需求明确/)
   const plan = messages.find((message) => message.kind === 'plan')
   assert.ok(plan, 'a formatted plan notice is posted')
+  assert.ok(messages.indexOf(ack) < messages.indexOf(plan), 'ack precedes the plan')
   assert.match(plan.text, /任务分工（项目经理）/)
   assert.match(plan.text, /前端开发 — 实现登录页面/)
   assert.match(plan.text, /后端开发 — 实现登录接口/)
@@ -331,10 +358,13 @@ test('explicit @mention targets only the mentioned employee', async (t) => {
   assert.equal(h.live.size, 1)
 
   const messages = chatMessages(h, 'group-main')
-  assert.equal(messages.length, 2)
+  assert.equal(messages.length, 3)
   assert.equal(messages[0].role, 'user')
-  assert.equal(messages[1].role, 'employee')
-  assert.ok(messages[1].text.includes('前端开发 已处理：@前端开发 请检查按钮样式'))
+  assert.equal(messages[1].kind, 'ack')
+  assert.equal(messages[1].senderId, 'emp-frontend')
+  assert.equal(messages[2].role, 'employee')
+  assert.equal(messages[2].kind, 'reply')
+  assert.ok(messages[2].text.includes('前端开发 已处理：@前端开发 请检查按钮样式'))
 })
 
 test('direct message runs only the employee behind the DM', async (t) => {
@@ -349,10 +379,12 @@ test('direct message runs only the employee behind the DM', async (t) => {
   assert.equal(h.live.size, 1)
 
   const messages = chatMessages(h, 'dm-emp-product-manager')
-  assert.equal(messages.length, 2)
-  assert.equal(messages[1].role, 'employee')
+  assert.equal(messages.length, 3)
+  assert.equal(messages[1].kind, 'ack')
   assert.equal(messages[1].senderId, 'emp-product-manager')
-  assert.ok(messages[1].text.includes('产品经理 已处理：请写一份需求提纲'))
+  assert.equal(messages[2].role, 'employee')
+  assert.equal(messages[2].kind, 'reply')
+  assert.ok(messages[2].text.includes('产品经理 已处理：请写一份需求提纲'))
 })
 
 test('invalid router JSON falls back to a direct reply without leaking the plan attempt', async (t) => {
@@ -372,9 +404,11 @@ test('invalid router JSON falls back to a direct reply without leaking the plan 
   assert.deepEqual(finished.assigned, ['emp-project-manager'])
   assert.deepEqual(finished.taskTitles, ['你好，介绍一下团队'])
   const messages = chatMessages(h, 'group-main')
-  assert.equal(messages.length, 2)
-  assert.equal(messages[1].role, 'employee')
-  assert.ok(messages[1].text.includes('项目经理 已处理：你好，介绍一下团队'))
+  assert.equal(messages.length, 3)
+  assert.equal(messages[1].kind, 'ack')
+  assert.equal(messages[2].role, 'employee')
+  assert.equal(messages[2].kind, 'reply')
+  assert.ok(messages[2].text.includes('项目经理 已处理：你好，介绍一下团队'))
   assert.ok(!messages.some((message) => message.kind === 'plan'))
 })
 
@@ -420,6 +454,9 @@ test('team_delegate runs a nested worker even when the caller has a custom API k
   assert.equal(h.adapters.length, 1)
   const frontendProvider = customProviderId('ws-test', 'emp-frontend')
   assert.deepEqual(h.adapters[0].providers, [frontendProvider])
+  assert.equal(h.ackRequests.length, 1)
+  assert.equal(h.ackRequests[0].provider, frontendProvider)
+  assert.equal(h.ackRequests[0].model, 'frontend-model')
   const frontendSession = h.store.getEmployee('emp-frontend').sessionId
   const frontendSelection = h.modelSelections.find((entry) => entry.sessionId === frontendSession)
   assert.deepEqual(frontendSelection.selection, {
@@ -432,7 +469,9 @@ test('team_delegate runs a nested worker even when the caller has a custom API k
   const texts = messages.map((message) => message.text)
   assert.ok(texts.some((text) => text.includes('后端接口字段：username, password')))
   assert.ok(texts.some((text) => text.includes('前端完成，后端返回：后端接口字段')))
-  const frontendReply = messages.find((message) => message.role === 'employee' && message.senderId === 'emp-frontend')
+  const frontendReply = messages.find((message) => (
+    message.role === 'employee' && message.senderId === 'emp-frontend' && message.kind === 'reply'
+  ))
   assert.ok(frontendReply)
   assert.equal(messages.at(-1).senderId, 'emp-frontend')
 })
@@ -463,7 +502,9 @@ test('employee depth=0 blocks nested delegation and reports the limit as a tool 
   assert.equal(finished.status, 'done')
   assert.equal(h.store.getEmployee('emp-backend').sessionId, null)
   const reply = chatMessages(h, 'dm-emp-frontend')
-    .find((message) => message.role === 'employee' && message.senderId === 'emp-frontend')
+    .find((message) => (
+      message.role === 'employee' && message.senderId === 'emp-frontend' && message.kind === 'reply'
+    ))
   assert.ok(reply)
   assert.match(reply.text, /委派失败：已达到 前端开发 的子任务深度上限。/)
 })
@@ -501,7 +542,9 @@ test('employee subagentCount limits how many direct children one turn can delega
   const finished = await waitJob(h, job.id)
   assert.equal(finished.status, 'done')
   const reply = chatMessages(h, 'dm-emp-frontend')
-    .find((message) => message.role === 'employee' && message.senderId === 'emp-frontend')
+    .find((message) => (
+      message.role === 'employee' && message.senderId === 'emp-frontend' && message.kind === 'reply'
+    ))
   assert.ok(reply)
   const delegated = JSON.parse(reply.text)
   assert.equal(delegated.first.ok, true)
@@ -651,7 +694,9 @@ test('reports delegation allows direct reports but rejects indirect reports', as
   const finished = await waitJob(h, job.id)
   assert.equal(finished.status, 'done')
   const reply = chatMessages(h, 'dm-emp-project-manager')
-    .find((message) => message.role === 'employee' && message.senderId === 'emp-project-manager')
+    .find((message) => (
+      message.role === 'employee' && message.senderId === 'emp-project-manager' && message.kind === 'reply'
+    ))
   assert.ok(reply)
   const delegated = JSON.parse(reply.text)
   assert.equal(delegated.first.ok, true)
@@ -697,9 +742,131 @@ test('@所有人 only targets employees allowed to access the group chat', async
   assert.equal(h.store.getEmployee('emp-frontend').sessionId, null)
   assert.equal(h.store.getEmployee('emp-project-manager').sessionId, null)
   assert.equal(h.store.getEmployee('emp-product-manager').sessionId, null)
+  const messages = chatMessages(h, group.id)
+  const ack = messages.find((message) => message.kind === 'ack')
+  assert.ok(ack, 'the only eligible employee acknowledges the @all message')
+  assert.equal(ack.senderId, 'emp-backend')
+  assert.ok(messages.indexOf(ack) < messages.findIndex((message) => message.kind === 'reply'))
 
   assert.throws(
     () => h.orchestrator.dispatch(group.id, '@前端开发 你好'),
     (error) => error.status === 403 && /没有该群聊的访问权限/.test(error.message),
   )
+})
+
+test('sends an immediate acknowledgement before the employee starts the work', async (t) => {
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  let entered
+  const arrived = new Promise((resolve) => {
+    entered = resolve
+  })
+  const h = createHarness({
+    respond({ text }) {
+      if (text.includes('用户消息：测试即时确认')) {
+        entered()
+        return gate.then(() => '任务已完成')
+      }
+      return '无关回复'
+    },
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-project-manager', '测试即时确认')
+  await arrived
+  const during = chatMessages(h, 'dm-emp-project-manager')
+  assert.equal(during.length, 2)
+  assert.equal(during[0].role, 'user')
+  assert.equal(during[1].kind, 'ack')
+  assert.equal(during[1].senderId, 'emp-project-manager')
+  assert.equal(during[1].jobId, job.id)
+  assert.equal(h.orchestrator.listJobs().find((item) => item.id === job.id).status, 'running')
+
+  assert.equal(h.ackRequests.length, 1)
+  const ackOptions = h.ackRequests[0]
+  assert.equal(ackOptions.provider, 'deepseek-official')
+  assert.equal(ackOptions.model, 'deepseek-flash')
+  const ackInput = ackOptions.messages[0].content[0].text
+  assert.match(ackInput, /需求明确/)
+  assert.match(ackInput, /需求需确认/)
+  assert.match(ackInput, /准备做什么/)
+  assert.match(ackInput, /测试即时确认/)
+
+  release()
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  const after = chatMessages(h, 'dm-emp-project-manager')
+  assert.equal(after.length, 3)
+  assert.equal(after[1].kind, 'ack')
+  assert.equal(after[2].kind, 'reply')
+  assert.equal(after[2].text, '任务已完成')
+})
+
+test('queues messages and acknowledges each one while the previous work is still running', async (t) => {
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  let entered
+  const arrived = new Promise((resolve) => {
+    entered = resolve
+  })
+  const workPrompts = []
+  const h = createHarness({
+    respond({ text }) {
+      workPrompts.push(text)
+      if (text.includes('用户消息：第一条消息')) {
+        entered()
+        return gate.then(() => '第一条完成')
+      }
+      return '第二条完成'
+    },
+  })
+  t.after(cleanup(h))
+
+  const first = h.orchestrator.dispatch('dm-emp-project-manager', '第一条消息')
+  const second = h.orchestrator.dispatch('dm-emp-project-manager', '第二条消息')
+  await arrived
+  await waitFor(
+    () => chatMessages(h, 'dm-emp-project-manager').filter((message) => message.kind === 'ack').length >= 2,
+    'both acknowledgements',
+  )
+  const acks = chatMessages(h, 'dm-emp-project-manager').filter((message) => message.kind === 'ack')
+  assert.deepEqual(acks.map((message) => message.jobId).sort(), [first.id, second.id].sort())
+  const queued = h.orchestrator.listJobs().find((item) => item.id === second.id)
+  assert.equal(queued.status, 'queued')
+  assert.equal(queued.taskTitles[0], '第二条消息')
+
+  release()
+  assert.equal((await waitJob(h, first.id)).status, 'done')
+  assert.equal((await waitJob(h, second.id)).status, 'done')
+  const messages = chatMessages(h, 'dm-emp-project-manager')
+  assert.deepEqual(
+    messages.filter((message) => message.kind === 'reply').map((message) => message.text),
+    ['第一条完成', '第二条完成'],
+  )
+  assert.equal(workPrompts.length, 2)
+  assert.ok(!workPrompts[0].includes('第二条消息'), 'queued follow-up must not leak into the running job')
+  assert.ok(workPrompts[1].includes('第二条消息'))
+})
+
+test('falls back to a deterministic acknowledgement when the acknowledgement call fails', async (t) => {
+  const h = createHarness({
+    ackRespond() {
+      throw new Error('确认模型暂时不可用')
+    },
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-project-manager', '请处理一下')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  const messages = chatMessages(h, 'dm-emp-project-manager')
+  const ack = messages.find((message) => message.kind === 'ack')
+  assert.ok(ack)
+  assert.equal(ack.senderId, 'emp-project-manager')
+  assert.match(ack.text, /收到/)
+  assert.equal(messages.at(-1).kind, 'reply')
 })

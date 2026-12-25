@@ -112,7 +112,7 @@ export const LIMITS = Object.freeze({
  * @property {string} [senderName]
  * @property {string} text
  * @property {number} at
- * @property {string} [kind] - notice | plan | reply | error
+ * @property {string} [kind] - notice | plan | reply | error | ack
  * @property {string} [jobId]
  */
 
