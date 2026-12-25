@@ -159,8 +159,24 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
     return normalized
   }
 
+  function workspaceDirectory(workspace) {
+    if (!workspace || typeof workspace !== 'object') return ''
+    if (typeof workspace.path === 'string' && workspace.path.trim() !== '') {
+      return workspace.path.trim()
+    }
+    const environmentId = workspace.defaultEnvironmentId
+    if (environmentId === undefined || environmentId === null) return ''
+    try {
+      const resolved = ctx.workspaceRegistry?.environments?.mainDirectory?.(environmentId)
+      return typeof resolved === 'string' ? resolved.trim() : ''
+    } catch (error) {
+      log('warn', `读取工作区目录失败：${error?.message || error}`)
+      return ''
+    }
+  }
+
   function workspaceLabel(workspace) {
-    return workspace.title || path.basename(workspace.path) || workspace.id
+    return workspace.title || path.basename(workspaceDirectory(workspace)) || workspace.id
   }
 
   async function resolveWorkspace(sessionId) {
@@ -207,7 +223,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
       ctx,
       store,
       projectId: workspace.id,
-      workspacePath: workspace.path,
+      workspacePath: workspaceDirectory(workspace),
       getProject: () => projects.getProject(workspace.id),
       logger,
     })
@@ -218,9 +234,10 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
 
   function syncWorkspaceMetadata(workspace) {
     const title = workspaceLabel(workspace)
+    const directory = workspaceDirectory(workspace)
     const project = projects.getProject(workspace.id)
-    if (project && (project.workspacePath !== workspace.path || project.workspaceTitle !== title)) {
-      return projects.updateProject(workspace.id, { workspacePath: workspace.path, workspaceTitle: title })
+    if (project && (project.workspacePath !== directory || project.workspaceTitle !== title)) {
+      return projects.updateProject(workspace.id, { workspacePath: directory, workspaceTitle: title })
     }
     return project
   }
@@ -242,7 +259,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
     if (projects.listProjects().length === 0) {
       projects.adoptLegacyWorkspace({
         id: workspace.id,
-        path: workspace.path,
+        path: workspaceDirectory(workspace),
         title: workspaceLabel(workspace),
       })
     }
@@ -255,7 +272,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
         state: runtime.store.snapshot(),
         jobs: runtime.orchestrator.listJobs(),
         project,
-        workspace: { id: workspace.id, title: workspaceLabel(workspace), path: workspace.path },
+        workspace: { id: workspace.id, title: workspaceLabel(workspace), path: workspaceDirectory(workspace) },
         permissionCatalog: catalogSnapshot(),
         context: {
           sessionId,
@@ -269,7 +286,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
       state: null,
       jobs: [],
       project: null,
-      workspace: { id: workspace.id, title: workspaceLabel(workspace), path: workspace.path },
+      workspace: { id: workspace.id, title: workspaceLabel(workspace), path: workspaceDirectory(workspace) },
       permissionCatalog: catalogSnapshot(),
       context: {
         sessionId,
@@ -284,7 +301,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
     if (projects.listProjects().length === 0) {
       projects.adoptLegacyWorkspace({
         id: workspace.id,
-        path: workspace.path,
+        path: workspaceDirectory(workspace),
         title: workspaceLabel(workspace),
       })
     }
@@ -316,7 +333,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
       if (projects.listProjects().length === 0) {
         projects.adoptLegacyWorkspace({
           id: workspace.id,
-          path: workspace.path,
+          path: workspaceDirectory(workspace),
           title: workspaceLabel(workspace),
         })
       }
@@ -324,7 +341,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
       if (!project) {
         project = projects.createProject({
           workspaceId: workspace.id,
-          workspacePath: workspace.path,
+          workspacePath: workspaceDirectory(workspace),
           workspaceTitle: workspaceLabel(workspace),
           name: teamName,
           defaultPermissionPreset: initialPresetForSession(sessionId),

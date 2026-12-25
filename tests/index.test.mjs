@@ -167,3 +167,57 @@ test('organization host resolves session workspaces and isolates projects', asyn
   )
   assert.equal(workspaces.find((workspace) => workspace.id === 'workspace-alpha').title, 'Alpha')
 })
+
+test('organization host reads the workspace directory from its default environment', async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-org-host-env-'))
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }))
+  const manager = createProjectManager({ rootDir, logger: silent })
+  const workspaces = [{
+    id: 'workspace-env',
+    title: 'Env Workspace',
+    defaultEnvironmentId: 'env-one',
+    sessionIds: ['session-env'],
+    async attachSession() {},
+  }]
+  const ctx = {
+    agents: { get() { return undefined } },
+    llm: {
+      registerAdapter() {
+        return Object.assign(() => {}, { replace() {} })
+      },
+    },
+    sessionTitle: { rename() {} },
+    permissionPresets: {
+      current() { return 'workspace-write' },
+      set() {},
+      catalog() {
+        return {
+          options: [{ value: 'workspace-write', name: '工作区写入' }],
+          defaultOptions: [{ value: 'workspace-write', name: '工作区写入' }],
+          defaultPreset: 'workspace-write',
+        }
+      },
+    },
+    workspaceRegistry: {
+      list: () => workspaces,
+      environments: {
+        mainDirectory(id) {
+          if (id !== 'env-one') throw new Error('unknown environment')
+          return 'F:/projects/env'
+        },
+      },
+      resolveByPath: async () => undefined,
+      create: async () => undefined,
+    },
+  }
+  const host = createOrganizationHost({ ctx, manager, logger: silent })
+  t.after(() => host.dispose())
+
+  const created = await (await host.handlers.projectCreate(requestJson({
+    sessionId: 'session-env',
+    teamName: 'Env Team',
+  }))).json()
+  assert.equal(created.ok, true)
+  assert.equal(created.project.workspacePath, 'F:/projects/env')
+  assert.equal(created.workspace.path, 'F:/projects/env')
+})
