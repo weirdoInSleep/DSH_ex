@@ -457,6 +457,7 @@ test('team_delegate runs a nested worker even when the caller has a custom API k
   assert.equal(h.ackRequests.length, 1)
   assert.equal(h.ackRequests[0].provider, frontendProvider)
   assert.equal(h.ackRequests[0].model, 'frontend-model')
+  assert.equal('reasoningEffort' in h.ackRequests[0], false)
   const frontendSession = h.store.getEmployee('emp-frontend').sessionId
   const frontendSelection = h.modelSelections.find((entry) => entry.sessionId === frontendSession)
   assert.deepEqual(frontendSelection.selection, {
@@ -788,6 +789,7 @@ test('sends an immediate acknowledgement before the employee starts the work', a
   const ackOptions = h.ackRequests[0]
   assert.equal(ackOptions.provider, 'deepseek-official')
   assert.equal(ackOptions.model, 'deepseek-flash')
+  assert.equal(ackOptions.reasoningEffort, 'low')
   const ackInput = ackOptions.messages[0].content[0].text
   assert.match(ackInput, /需求明确/)
   assert.match(ackInput, /需求需确认/)

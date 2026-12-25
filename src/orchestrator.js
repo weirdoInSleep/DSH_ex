@@ -775,6 +775,15 @@ export function createOrganizationOrchestrator({
     return '收到，我先确认需求并开始处理，稍后给出结果。'
   }
 
+  function ackModelSelectionFor(employee) {
+    const selection = modelSelectionFor(employee)
+    if (selection.provider === 'deepseek-official'
+      && (selection.reasoningEffort === 'high' || selection.reasoningEffort === 'max')) {
+      return { ...selection, reasoningEffort: 'low' }
+    }
+    return selection
+  }
+
   async function requestAckReply(employee, system, input) {
     if (!ctx.llm || typeof ctx.llm.stream !== 'function') {
       throw new Error('LLM 服务不可用')
@@ -791,7 +800,7 @@ export function createOrganizationOrchestrator({
     const collect = (async () => {
       let text = ''
       for await (const chunk of ctx.llm.stream({
-        ...modelSelectionFor(employee),
+        ...ackModelSelectionFor(employee),
         system,
         messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
         signal: controller.signal,

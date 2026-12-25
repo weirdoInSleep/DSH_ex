@@ -204,8 +204,10 @@ Body: `{ "sessionId": "…", "chatId": "…", "text": "…" }` → `{ "ok": true
   immediately even while an earlier job is still running.
 - Acknowledgement generation uses a lightweight `ctx.llm.stream` call with the
   employee's model route (including a custom provider route), a 10-second
-  timeout and an 800-character cap. A failed or timed-out call falls back to a
-  deterministic acknowledgement and never blocks the job.
+  timeout and an 800-character cap. On the `deepseek-official` route, `high` or
+  `max` reasoning effort is lowered to `low` for latency; an explicit `off` or
+  `low` is kept. A failed or timed-out call falls back to a deterministic
+  acknowledgement and never blocks the job.
 - A job's prompt transcript includes the conversation before its user message
   and the messages between that user message and the next user message, so
   later queued messages do not leak into earlier jobs.
