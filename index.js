@@ -14,7 +14,7 @@ import { API, LIMITS, OrgError } from './src/contracts.js'
 import { createOrganizationOrchestrator } from './src/orchestrator.js'
 import { createProjectManager } from './src/projects.js'
 
-export const inject = ['connection', 'agents', 'llm', 'sessionTitle', 'workspaceRegistry', 'permissionPresets']
+export const inject = ['connection', 'agents', 'agentPresets', 'llm', 'sessionTitle', 'workspaceRegistry', 'permissionPresets']
 
 const JSON_HEADERS = Object.freeze({
   'content-type': 'application/json; charset=utf-8',

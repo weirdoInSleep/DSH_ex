@@ -191,9 +191,10 @@ Body: `{ "sessionId": "…", "id": "…" }`. DMs cannot be deleted
 
 Body: `{ "sessionId": "…", "chatId": "…", "text": "…" }` → `{ "ok": true, "job": { … } }`.
 
-- The user message is appended and a FIFO job is queued before returning; the
+- The user message is appended and a job is queued before returning; the
   orchestrator runs asynchronously and appends acknowledgement, employee and
-  system messages. The browser polls `state` while jobs are active.
+  system messages. Jobs start when their required employee sessions are free.
+  The browser polls `state` while jobs are active.
 - Every dispatched message first gets an immediate acknowledgement: the DM
   employee, each explicitly mentioned eligible employee, or the group router
   once for router-mode messages and `@所有人`. The acknowledgement is an
@@ -378,16 +379,30 @@ independent of DSH execution permissions.
   coordinator for router-mode messages and `@所有人`. Acknowledgements are
   generated with a separate lightweight LLM call (same employee model route),
   ordered per chat, and appended with `kind: "ack"`; a generated job waits for
-  its acknowledgement, then runs. Queued messages are acknowledged immediately
-  while each chat's job queue remains FIFO.
+  its acknowledgement, then runs. Acknowledgements are generated in per-chat
+  submission order, so queued messages are acknowledged immediately even while
+  an earlier job or background delegation is still running.
 - The router is the team's `routerEmployeeId` when that employee is eligible;
   otherwise the first eligible root, otherwise the first eligible employee.
   Groups without eligible employees cannot be dispatched into.
 - Workers collaborate through the `team_delegate` tool, which enforces the
   caller's `orgPermissions`, depth and per-employee child count, blocks cycles
-  and busy targets, and enforces the per-job delegation budget. A task watchdog
-  aborts a stuck employee turn after ten minutes by default (the timeout is
-  configurable through `createOrganizationOrchestrator`; `0` disables it).
+  and busy targets, and enforces the per-job delegation budget. Delegation is
+  asynchronous: the tool immediately returns
+  `{ ok: true, dispatched: true, employeeId, employeeName, title }`; the target
+  employee runs in the background and its reply is posted to the chat when it
+  finishes. The job waits for all delegated tasks (including nested ones) to
+  settle before completing. A delegated failure is posted as a system error
+  and recorded in the job's results without rejecting the parent turn. A task
+  watchdog aborts a stuck employee turn after ten minutes by default (the
+  timeout is configurable through `createOrganizationOrchestrator`; `0`
+  disables it).
+- DM jobs run one extra synthesis turn for the DM employee after background
+  delegations settle, using the collected delegated results. Router-mode
+  synthesis also appends delegated results to the worker results it receives.
+  Mention jobs wait for delegated results but do not add a separate synthesis
+  turn. The `team_delegate` receipt is not a result; prompts tell employees not
+  to wait for or invent child results.
 - Employees configured with a non-empty `apiKey` use a dynamically registered
   OpenAI-compatible LLM adapter. The provider id is
   `org-<sha256(projectId) first 10 hex>-<employeeId>`, so providers are isolated
@@ -395,17 +410,28 @@ independent of DSH execution permissions.
   profile's default DSH route. The adapter streams the normal DSH
   `StreamChunk` protocol (tool calls included) so the employee's own DSH
   session can use tools, including `team_delegate`.
-- Jobs are held per project runtime in insertion order. A chat runs at most one
-  job at a time and starts its queued jobs in FIFO order; jobs in different
-  chats run in parallel when their required employees are free. DM and mention
-  jobs reserve their target employees when they start, and router-mode jobs
-  reserve the router, so a busy employee keeps conflicting jobs queued.
-  Employee turns serialize per employee; busy delegation targets are rejected
-  with `409 ORG_EMPLOYEE_BUSY`. Completed jobs are trimmed to keep at most 24.
+- Jobs are held per project runtime in insertion order. A job starts when the
+  employees it targets are free. DM and mention jobs claim their target
+  employees, and router-mode jobs claim the router, only until that employee's
+  first turn finishes; a delegating employee therefore releases its session
+  while background delegations keep running, and a follow-up message in the
+  same or another chat can start. Follow-up jobs in a chat can run while an
+  earlier job waits for background delegations. Employee turns still serialize
+  per employee; busy delegation targets are rejected with
+  `409 ORG_EMPLOYEE_BUSY`. Completed jobs are trimmed to keep at most 24.
 - `job.assigned` starts with the DM, mentioned, or planned employees. When a
   running employee delegates through `team_delegate`, the target employee is
   added to that job's `assigned` list, so the job strip reflects working
   subagents.
+- The plugin bundle declares the `organization-employee` agent preset, which
+  enables DSH's `compaction-basic` automatic condensation and
+  `tool-result-pruner` trimming without adding other tools. Every employee
+  session is bound during setup to its recorded preset, or to
+  `organization-employee` when none is recorded. Employee sessions therefore
+  compact as context pressure builds and recover from context-window overflow
+  instead of failing the task. Existing sessions with no recorded preset mount
+  `organization-employee` on their next resume; the plugin requires the
+  `agentPresets` service.
 
 ## Limits
 

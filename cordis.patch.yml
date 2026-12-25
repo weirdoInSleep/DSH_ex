@@ -1,3 +1,28 @@
 - insert:
     - id: local-organization
       name: '@local/dsh-organization'
+    - id: preset-organization-employee
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: organization-employee
+        name: 组织员工
+        description: 组织 AI 员工专用预设：保留现有工具，仅启用上下文压缩与超大工具结果裁剪。
+        order: 90
+        plugins:
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

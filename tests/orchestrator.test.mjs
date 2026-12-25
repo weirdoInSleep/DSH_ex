@@ -36,6 +36,7 @@ function createHarness({
   employees = {},
   taskTimeoutMs = 0,
   defaultPermissionPreset = null,
+  agentPresets = null,
 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-org-orch-'))
   const store = createOrganizationStore({ filePath: path.join(dir, 'data.json') })
@@ -45,6 +46,7 @@ function createHarness({
 
   const live = new Map()
   const created = []
+  const createdMeta = []
   const resumed = []
   const disposedSessions = []
   const adapters = []
@@ -144,15 +146,15 @@ function createHarness({
         },
       },
     }
-    options.setup?.(setupCtx, agent)
-    return agent
+    return { agent, setupCtx }
   }
 
-  function insertAgent(options, isResume) {
+  async function insertAgent(options, isResume) {
     if (live.has(options.sessionId)) {
       throw new Error(`agent "${options.sessionId}" is already registered`)
     }
-    const agent = createFakeAgent(options, isResume)
+    const { agent, setupCtx } = createFakeAgent(options, isResume)
+    await options.setup?.(setupCtx, agent)
     const handle = {
       agent,
       async dispose() {
@@ -169,6 +171,7 @@ function createHarness({
       get: (id) => live.get(id)?.agent,
       async create(options) {
         created.push(options.sessionId)
+        createdMeta.push({ ...(options.meta || {}) })
         return insertAgent(options, false)
       },
       async resume(options) {
@@ -179,6 +182,7 @@ function createHarness({
         }, true)
       },
     },
+    ...(agentPresets ? { agentPresets } : {}),
     llm: {
       registerAdapter(providers, adapter) {
         const entry = { providers: [...providers], adapter, disposed: false }
@@ -244,6 +248,7 @@ function createHarness({
     orchestrator,
     live,
     created,
+    createdMeta,
     resumed,
     disposedSessions,
     adapters,
@@ -423,6 +428,7 @@ test('team_delegate runs a nested worker even when the caller has a custom API k
     },
     respond({ agent, employee, text }) {
       if (employee?.id === 'emp-frontend') {
+        if (text.includes('请向用户汇总结果')) return '前端汇总：后端已返回接口字段。'
         const tool = agent._tools.get('team_delegate')
         assert.ok(tool, 'team_delegate is available to the employee')
         const result = tool.execute(
@@ -434,7 +440,7 @@ test('team_delegate runs a nested worker even when the caller has a custom API k
           { agent },
         )
         return result.then((value) => (value.ok
-          ? `前端完成，后端返回：${value.result}`
+          ? `前端已派单：${value.employeeName}（${value.title}），dispatched=${value.dispatched}`
           : `委派失败：${value.error}`))
       }
       if (employee?.id === 'emp-backend' && text.includes('请直接完成你负责的部分')) {
@@ -470,12 +476,16 @@ test('team_delegate runs a nested worker even when the caller has a custom API k
   const messages = chatMessages(h, 'dm-emp-frontend')
   const texts = messages.map((message) => message.text)
   assert.ok(texts.some((text) => text.includes('后端接口字段：username, password')))
-  assert.ok(texts.some((text) => text.includes('前端完成，后端返回：后端接口字段')))
+  assert.ok(texts.some((text) => text.includes('前端已派单：后端开发（提供接口字段），dispatched=true')))
+  assert.ok(texts.some((text) => text.includes('前端汇总：后端已返回接口字段。')))
   const frontendReply = messages.find((message) => (
     message.role === 'employee' && message.senderId === 'emp-frontend' && message.kind === 'reply'
   ))
   assert.ok(frontendReply)
-  assert.equal(messages.at(-1).senderId, 'emp-frontend')
+  const backendReply = messages.find((message) => (
+    message.role === 'employee' && message.senderId === 'emp-backend' && message.kind === 'reply'
+  ))
+  assert.ok(backendReply)
 })
 
 test('employee depth=0 blocks nested delegation and reports the limit as a tool error', async (t) => {
@@ -488,6 +498,7 @@ test('employee depth=0 blocks nested delegation and reports the limit as a tool 
     },
     respond({ agent, employee, text }) {
       if (employee?.id === 'emp-frontend') {
+        if (text.includes('请向用户汇总结果')) return '前端汇总完成'
         const tool = agent._tools.get('team_delegate')
         return tool.execute(
           { employeeId: 'emp-backend', title: '接口', task: '给出接口定义。' },
@@ -526,6 +537,7 @@ test('employee subagentCount limits how many direct children one turn can delega
     },
     respond({ agent, employee, text }) {
       if (employee?.id === 'emp-frontend') {
+        if (text.includes('请向用户汇总结果')) return '前端汇总完成'
         const tool = agent._tools.get('team_delegate')
         return tool.execute(
           { employeeId: 'emp-backend', title: '接口', task: '给出接口定义。' },
@@ -678,6 +690,7 @@ test('reports delegation allows direct reports but rejects indirect reports', as
     },
     respond({ agent, employee, text }) {
       if (employee?.id === 'emp-project-manager') {
+        if (text.includes('请向用户汇总结果')) return '项目经理汇总完成'
         const tool = agent._tools.get('team_delegate')
         return tool.execute(
           { employeeId: 'emp-product-manager', title: '需求拆解', task: '请拆解这个需求。' },
@@ -1001,4 +1014,85 @@ test('rejects a delegation to an employee who is busy in another job', async (t)
 
   release()
   assert.equal((await waitJob(h, backendJob.id)).status, 'done')
+})
+
+test('releases the delegating employee so a follow-up can run while delegated work continues', async (t) => {
+  let releaseBackend
+  const backendGate = new Promise((resolve) => {
+    releaseBackend = resolve
+  })
+  let enteredBackend
+  const backendArrived = new Promise((resolve) => {
+    enteredBackend = resolve
+  })
+  const h = createHarness({
+    respond({ agent, employee, text }) {
+      if (employee?.id === 'emp-project-manager' && text.includes('用户消息：先派单')) {
+        const tool = agent._tools.get('team_delegate')
+        return tool.execute(
+          { employeeId: 'emp-backend', title: '后台任务', task: '请处理后台任务。' },
+          { agent },
+        ).then((value) => (value.ok ? '已安排后端处理' : `派单失败：${value.error}`))
+      }
+      if (employee?.id === 'emp-backend' && text.includes('请直接完成你负责的部分')) {
+        enteredBackend()
+        return backendGate.then(() => '后端后台结果')
+      }
+      if (employee?.id === 'emp-project-manager' && text.includes('用户消息：后续问题')) {
+        return '后续问题已答复'
+      }
+      if (employee?.id === 'emp-project-manager' && text.includes('请向用户汇总结果')) {
+        return '已汇总后端结果'
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const first = h.orchestrator.dispatch('dm-emp-project-manager', '先派单')
+  await backendArrived
+  await waitFor(
+    () => chatMessages(h, 'dm-emp-project-manager')
+      .some((message) => message.kind === 'reply' && message.text === '已安排后端处理'),
+    'delegating reply',
+  )
+  await waitFor(
+    () => !h.orchestrator.isEmployeeBusy('emp-project-manager'),
+    'project manager session release',
+  )
+  assert.equal(h.orchestrator.listJobs().find((item) => item.id === first.id).status, 'running')
+
+  const second = h.orchestrator.dispatch('dm-emp-project-manager', '后续问题')
+  const secondFinished = await waitJob(h, second.id)
+  assert.equal(secondFinished.status, 'done')
+  assert.ok(chatMessages(h, 'dm-emp-project-manager')
+    .some((message) => message.kind === 'reply' && message.text === '后续问题已答复'))
+  assert.equal(h.orchestrator.listJobs().find((item) => item.id === first.id).status, 'running')
+
+  releaseBackend()
+  const firstFinished = await waitJob(h, first.id)
+  assert.equal(firstFinished.status, 'done')
+  assert.ok(chatMessages(h, 'dm-emp-project-manager')
+    .some((message) => message.kind === 'reply' && message.text === '后端后台结果'))
+  assert.ok(chatMessages(h, 'dm-emp-project-manager')
+    .some((message) => message.kind === 'reply' && message.text === '已汇总后端结果'))
+  assert.ok(firstFinished.assigned.includes('emp-backend'))
+})
+
+test('mounts the employee agent preset so DSH context compaction applies', async (t) => {
+  const mounts = []
+  const h = createHarness({
+    agentPresets: {
+      presetForSession: () => null,
+      async mount(_agentCtx, presetId) {
+        mounts.push(presetId)
+      },
+    },
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-product-manager', '测试预设挂载')
+  assert.equal((await waitJob(h, job.id)).status, 'done')
+  assert.deepEqual(mounts, ['organization-employee'])
+  assert.equal(h.createdMeta[0].agentPreset, 'organization-employee')
 })
