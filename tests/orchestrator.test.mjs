@@ -1096,3 +1096,43 @@ test('mounts the employee agent preset so DSH context compaction applies', async
   assert.deepEqual(mounts, ['organization-employee'])
   assert.equal(h.createdMeta[0].agentPreset, 'organization-employee')
 })
+
+test('passes image attachments to the acknowledgement and employee prompt', async (t) => {
+  const agentContents = []
+  const h = createHarness({
+    respond({ message }) {
+      agentContents.push(message.content)
+      return '已看到图片'
+    },
+  })
+  t.after(cleanup(h))
+
+  const ref = {
+    attachmentId: 'att-image-1',
+    mediaType: 'image/png',
+    bytes: 3,
+    width: 1,
+    height: 1,
+    name: 'shot.png',
+  }
+  const job = h.orchestrator.dispatch('dm-emp-project-manager', '', [ref])
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+
+  const messages = chatMessages(h, 'dm-emp-project-manager')
+  assert.equal(messages[0].text, '[图片]')
+  assert.deepEqual(messages[0].attachments, [ref])
+  assert.equal(messages.at(-1).text, '已看到图片')
+
+  assert.equal(h.ackRequests.length, 1)
+  const ackContent = h.ackRequests[0].messages[0].content
+  assert.equal(ackContent[0].type, 'image')
+  assert.equal(ackContent[0].attachment.attachmentId, 'att-image-1')
+  assert.match(ackContent.at(-1).text, /图片/)
+
+  assert.equal(agentContents.length, 1)
+  assert.equal(agentContents[0][0].type, 'image')
+  assert.equal(agentContents[0][0].attachment.attachmentId, 'att-image-1')
+  assert.equal(agentContents[0][1].type, 'text')
+  assert.match(agentContents[0][1].text, /用户消息：\[图片\]/)
+})

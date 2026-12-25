@@ -691,3 +691,37 @@ test('createOrgAdapter resolves live employee routes and reports enabled provide
   )
   assert.equal(calls.length, 3)
 })
+
+test('maps user image blocks to OpenAI image_url content parts when a reader is available', async () => {
+  const { fetchImpl, calls } = createFetch(async () => jsonResponse(textPayload('seen')))
+  const adapter = createOpenAiAdapter({
+    resolveRoute: () => baseRoute,
+    fetchImpl,
+    readImage: async () => ({ data: new Uint8Array([1, 2, 3]) }),
+  })
+  await collect(adapter.stream({
+    provider: 'org-emp-1',
+    model: baseRoute.model,
+    messages: [{
+      role: 'user',
+      content: [
+        {
+          type: 'image',
+          attachment: {
+            attachmentId: 'att-1',
+            mediaType: 'image/png',
+            bytes: 3,
+            width: 1,
+            height: 1,
+          },
+        },
+        { type: 'text', text: '看图' },
+      ],
+    }],
+  }))
+  const userMessage = calls[0].body.messages.find((message) => message.role === 'user')
+  assert.deepEqual(userMessage.content, [
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,AQID' } },
+    { type: 'text', text: '看图' },
+  ])
+})

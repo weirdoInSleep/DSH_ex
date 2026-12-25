@@ -21,6 +21,7 @@ export const API = Object.freeze({
   groupSave: '/api/organization.group.save',
   groupDelete: '/api/organization.group.delete',
   dispatch: '/api/organization.chat.dispatch',
+  attachment: '/api/organization.attachment',
 })
 
 export const PROVIDER_PREFIX = 'org-'
@@ -114,6 +115,7 @@ export const LIMITS = Object.freeze({
  * @property {number} at
  * @property {string} [kind] - notice | plan | reply | error | ack
  * @property {string} [jobId]
+ * @property {Array<{attachmentId:string, mediaType:string, bytes:number, width:number, height:number, name?:string}>} [attachments]
  */
 
 /**

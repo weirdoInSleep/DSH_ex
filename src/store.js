@@ -48,6 +48,41 @@ const MAX_METADATA_LENGTH = 200
 const MAX_KIND_LENGTH = 64
 const MESSAGE_ROLES = new Set(['user', 'employee', 'system'])
 const MESSAGE_METADATA_FIELDS = ['senderId', 'senderName', 'kind', 'jobId']
+const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const MAX_MESSAGE_ATTACHMENTS = 20
+
+function normalizeMessageAttachments(value) {
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) throw new OrgError('消息图片附件格式无效', 400, 'ORG_BAD_ATTACHMENT')
+  if (value.length > MAX_MESSAGE_ATTACHMENTS) {
+    throw new OrgError(`单条消息最多 ${MAX_MESSAGE_ATTACHMENTS} 张图片`, 400, 'ORG_BAD_ATTACHMENT')
+  }
+  return value.map((item) => {
+    if (!isPlainObject(item)) throw new OrgError('消息图片附件格式无效', 400, 'ORG_BAD_ATTACHMENT')
+    const attachmentId = typeof item.attachmentId === 'string' ? item.attachmentId.trim() : ''
+    const mediaType = typeof item.mediaType === 'string' ? item.mediaType.trim() : ''
+    const bytes = Number(item.bytes)
+    const width = Number(item.width)
+    const height = Number(item.height)
+    if (!attachmentId
+      || !IMAGE_MEDIA_TYPES.has(mediaType)
+      || !Number.isInteger(bytes) || bytes <= 0
+      || !Number.isInteger(width) || width <= 0
+      || !Number.isInteger(height) || height <= 0) {
+      throw new OrgError('消息图片附件格式无效', 400, 'ORG_BAD_ATTACHMENT')
+    }
+    const normalized = { attachmentId, mediaType, bytes, width, height }
+    const name = typeof item.name === 'string' ? item.name.trim() : ''
+    if (name) normalized.name = name.slice(0, 255)
+    const original = item.originalDimensions
+    if (isPlainObject(original)
+      && Number.isInteger(Number(original.width)) && Number(original.width) > 0
+      && Number.isInteger(Number(original.height)) && Number(original.height) > 0) {
+      normalized.originalDimensions = { width: Number(original.width), height: Number(original.height) }
+    }
+    return normalized
+  })
+}
 
 /**
  * Resolve the organization data file under the active DSH profile directory.
@@ -783,6 +818,7 @@ export function createOrganizationStore({
     const text = message.text.trim()
     if (!text) throw new OrgError('消息内容不能为空', 400)
     if (text.length > LIMITS.message) throw new OrgError(`消息内容不能超过 ${LIMITS.message} 个字符`, 400)
+    const attachments = normalizeMessageAttachments(message.attachments)
 
     const metadata = {}
     for (const field of MESSAGE_METADATA_FIELDS) {
@@ -805,6 +841,7 @@ export function createOrganizationStore({
       ...metadata,
       text,
       at: ts,
+      ...(attachments.length > 0 ? { attachments } : {}),
     }
     chat.messages.push(created)
     if (chat.messages.length > LIMITS.chatHistory) {

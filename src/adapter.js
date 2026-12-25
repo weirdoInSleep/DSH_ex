@@ -112,7 +112,57 @@ function mapTool(message) {
   }
 }
 
-function mapMessages(options) {
+async function userContent(content, readImage) {
+  if (typeof readImage !== 'function') return userText(content)
+  const blocks = Array.isArray(content) ? content : []
+  const hasImage = blocks.some((block) => isRecord(block) && block.type === 'image' && isRecord(block.attachment))
+  if (!hasImage) return userText(content)
+  const parts = []
+  let text = ''
+  const flushText = () => {
+    if (text !== '') {
+      parts.push({ type: 'text', text })
+      text = ''
+    }
+  }
+  for (const block of blocks) {
+    if (typeof block === 'string') {
+      text += block
+      continue
+    }
+    if (!isRecord(block)) continue
+    if (block.type === 'text' && typeof block.text === 'string') {
+      text += block.text
+      continue
+    }
+    if (block.type === 'image' && isRecord(block.attachment)) {
+      flushText()
+      try {
+        const stored = await readImage(block.attachment)
+        const data = stored && stored.data !== undefined ? stored.data : stored
+        if (!(data instanceof Uint8Array)) throw new Error('image bytes unavailable')
+        const mediaType = isNonEmptyString(block.attachment.mediaType)
+          ? block.attachment.mediaType
+          : 'image/png'
+        parts.push({
+          type: 'image_url',
+          image_url: { url: `data:${mediaType};base64,${Buffer.from(data).toString('base64')}` },
+        })
+      } catch {
+        text += '[image omitted]'
+      }
+      continue
+    }
+    if (block.type === 'file') {
+      text += '[file omitted]'
+    }
+  }
+  flushText()
+  if (parts.every((part) => part.type === 'text')) return parts.map((part) => part.text).join('')
+  return parts
+}
+
+async function mapMessages(options, readImage) {
   const messages = []
   if (isNonEmptyString(options.system)) {
     messages.push({ role: 'system', content: options.system })
@@ -127,7 +177,7 @@ function mapMessages(options) {
         messages.push({ role: 'developer', content: joinTextBlocks(message.content) })
         break
       case 'user':
-        messages.push({ role: 'user', content: userText(message.content) })
+        messages.push({ role: 'user', content: await userContent(message.content, readImage) })
         break
       case 'assistant':
         messages.push(mapAssistant(message))
@@ -373,7 +423,7 @@ function responseChunks(message, finishReason, rawUsage) {
  *   fetchImpl?: typeof fetch,
  * }} [options]
  */
-export function createOpenAiAdapter({ resolveRoute, fetchImpl = globalThis.fetch } = {}) {
+export function createOpenAiAdapter({ resolveRoute, fetchImpl = globalThis.fetch, readImage } = {}) {
   if (typeof fetchImpl !== 'function') {
     throw new Error('OpenAI-compatible adapter requires a fetch implementation')
   }
@@ -440,7 +490,7 @@ export function createOpenAiAdapter({ resolveRoute, fetchImpl = globalThis.fetch
       if (signal?.aborted) throw abortedError()
 
       const model = opts.model || route.model
-      const messages = mapMessages(opts)
+      const messages = await mapMessages(opts, readImage)
       const tools = mapTools(opts.tools)
       const body = {
         model,
@@ -613,7 +663,7 @@ function enabledProviderIds(employees, projectId) {
  *   fetchImpl?: typeof fetch,
  * }} options
  */
-export function createOrgAdapter({ getEmployee, projectId, fetchImpl = globalThis.fetch } = {}) {
+export function createOrgAdapter({ getEmployee, projectId, fetchImpl = globalThis.fetch, readImage } = {}) {
   if (typeof getEmployee !== 'function') {
     throw new Error('createOrgAdapter requires getEmployee(id)')
   }
@@ -628,6 +678,7 @@ export function createOrgAdapter({ getEmployee, projectId, fetchImpl = globalThi
       return employeeId === '' ? undefined : getEmployee(employeeId)
     },
     fetchImpl,
+    readImage,
   })
   adapter.syncProviders = (employees) => enabledProviderIds(employees, projectId)
   return adapter

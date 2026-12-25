@@ -733,3 +733,35 @@ test('snapshot returns chat messages in chronological order', () => {
     ['late', 'early', 'mid', 'mid-2'],
   )
 })
+
+test('appendMessage stores validated image attachments and rejects malformed ones', () => {
+  const { store } = setup()
+  const chatId = 'group-main'
+  const ref = {
+    attachmentId: 'att-1',
+    mediaType: 'image/png',
+    bytes: 3,
+    width: 1,
+    height: 1,
+    name: 'shot.png',
+  }
+  const created = store.appendMessage(chatId, { role: 'user', text: '[图片]', attachments: [ref] })
+  assert.deepEqual(created.attachments, [ref])
+  const stored = store.snapshot().chats.find((chat) => chat.id === chatId).messages.at(-1)
+  assert.deepEqual(stored.attachments, [ref])
+  expectOrgError(() => store.appendMessage(chatId, {
+    role: 'user',
+    text: 'x',
+    attachments: 'not-an-array',
+  }), 400)
+  expectOrgError(() => store.appendMessage(chatId, {
+    role: 'user',
+    text: 'x',
+    attachments: [{ ...ref, mediaType: 'image/svg+xml' }],
+  }), 400)
+  expectOrgError(() => store.appendMessage(chatId, {
+    role: 'user',
+    text: 'x',
+    attachments: [{ ...ref, bytes: 0 }],
+  }), 400)
+})

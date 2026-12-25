@@ -17,7 +17,7 @@ function requestJson(body) {
   })
 }
 
-function makeContext(sessionPresets) {
+function makeContext(sessionPresets, extraCtx = {}) {
   const workspaces = [
     { id: 'workspace-alpha', path: 'F:/projects/alpha', title: 'Alpha', sessionIds: ['session-alpha'] },
     { id: 'workspace-beta', path: 'F:/projects/beta', title: 'Beta', sessionIds: ['session-beta'] },
@@ -64,6 +64,7 @@ function makeContext(sessionPresets) {
         resolveByPath: async (value) => workspaces.find((workspace) => workspace.path === value),
         create: async () => undefined,
       },
+      ...extraCtx,
     },
   }
 }
@@ -220,4 +221,71 @@ test('organization host reads the workspace directory from its default environme
   assert.equal(created.ok, true)
   assert.equal(created.project.workspacePath, 'F:/projects/env')
   assert.equal(created.workspace.path, 'F:/projects/env')
+})
+
+test('organization host stores uploaded images, exposes refs in state, and serves bytes', async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-org-host-image-'))
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }))
+  const manager = createProjectManager({ rootDir, logger: silent })
+  const bytes = Buffer.from([1, 2, 3, 4])
+  const stored = []
+  const attachments = {
+    async admitPromptContent(parts) {
+      return parts.map((part, index) => {
+        const ref = {
+          attachmentId: `att-${stored.length + index + 1}`,
+          mediaType: part.mediaType,
+          bytes: bytes.length,
+          width: 1,
+          height: 1,
+          ...(part.name ? { name: part.name } : {}),
+        }
+        stored.push({ ref, data: Buffer.from(part.data, 'base64') })
+        return { type: 'image', attachment: ref }
+      })
+    },
+    async readImage(ref) {
+      const entry = stored.find((item) => item.ref.attachmentId === ref.attachmentId)
+      if (!entry) throw new Error('attachment missing')
+      return { ref: entry.ref, data: new Uint8Array(entry.data) }
+    },
+  }
+  const { ctx } = makeContext(
+    new Map([['session-alpha', { cwd: 'F:/projects/alpha', preset: 'auto' }]]),
+    { attachments },
+  )
+  const host = createOrganizationHost({ ctx, manager, logger: silent })
+  t.after(() => host.dispose())
+
+  const created = await (await host.handlers.projectCreate(requestJson({
+    sessionId: 'session-alpha',
+    teamName: 'Alpha Team',
+  }))).json()
+  assert.equal(created.ok, true)
+
+  const dispatched = await (await host.handlers.dispatch(requestJson({
+    sessionId: 'session-alpha',
+    chatId: 'dm-emp-product-manager',
+    text: '',
+    images: [{ mediaType: 'image/png', data: bytes.toString('base64'), name: 'shot.png' }],
+  }))).json()
+  assert.equal(dispatched.ok, true)
+  assert.ok(['queued', 'running'].includes(dispatched.job.status))
+
+  const state = await (await host.handlers.state(new Request(
+    'http://localhost/api/organization.state?sessionId=session-alpha',
+  ))).json()
+  const message = state.state.chats
+    .find((chat) => chat.id === 'dm-emp-product-manager')
+    .messages[0]
+  assert.equal(message.text, '[图片]')
+  assert.equal(message.attachments.length, 1)
+  assert.equal(message.attachments[0].name, 'shot.png')
+
+  const response = await host.handlers.attachment(new Request(
+    `http://localhost/api/organization.attachment?sessionId=session-alpha&attachmentId=${message.attachments[0].attachmentId}`,
+  ))
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('content-type'), 'image/png')
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes)
 })

@@ -189,7 +189,7 @@ Body: `{ "sessionId": "…", "id": "…" }`. DMs cannot be deleted
 
 ### `POST /api/organization.chat.dispatch`
 
-Body: `{ "sessionId": "…", "chatId": "…", "text": "…" }` → `{ "ok": true, "job": { … } }`.
+Body: `{ "sessionId": "…", "chatId": "…", "text": "…", "images"?: [{ "mediaType": "image/png", "data": "<base64>", "name"?: "…" }] }` → `{ "ok": true, "job": { … } }`.
 
 - The user message is appended and a job is queued before returning; the
   orchestrator runs asynchronously and appends acknowledgement, employee and
@@ -207,12 +207,21 @@ Body: `{ "sessionId": "…", "chatId": "…", "text": "…" }` → `{ "ok": true
   employee's model route (including a custom provider route), a 10-second
   timeout and an 800-character cap. On the `deepseek-official` route, `high` or
   `max` reasoning effort is lowered to `low` for latency; an explicit `off` or
-  `low` is kept. A failed or timed-out call falls back to a deterministic
+  `low` is kept. When the user message carries images they are included in the
+  acknowledgement request as image blocks. A failed or timed-out call falls back to a deterministic
   acknowledgement and never blocks the job.
 - A job's prompt transcript includes the conversation before its user message
   and the messages between that user message and the next user message, so
   later queued messages do not leak into earlier jobs.
-- `text` must be a non-empty trimmed string of at most 4000 characters.
+- `text` must be a trimmed string of at most 4000 characters; it may be empty
+  only when `images` is non-empty, in which case the stored message text is
+  `[图片]`.
+- `images` entries are validated and stored through
+  `ctx.attachments.admitPromptContent`; the resulting `ImageAttachmentRef`s are
+  written to the user message's `attachments` and passed as image blocks to the
+  acknowledgement, the DM/mentioned/router employees, and delegated child
+  tasks. Invalid images return `400 ORG_BAD_IMAGE`; a profile without the
+  attachment service returns `503 ORG_IMAGES_UNAVAILABLE`.
 - Group chat pre-checks: when the group has no employee eligible under
   `chatVisibility`, `400 ORG_EMPTY_GROUP` (`该群聊没有具备访问权限的 AI 员工，请检查群成员或群聊可见范围。`);
   when the message has no `@所有人` and explicitly `@name`s an employee who is
@@ -226,6 +235,13 @@ Body: `{ "sessionId": "…", "chatId": "…", "text": "…" }` → `{ "ok": true
   with status `queued | running | done | failed`.
 - Chat missing: `404 ORG_NOT_FOUND`; DM's employee missing:
   `404 ORG_EMPLOYEE_GONE`; their chat gone: `404 ORG_CHAT_GONE`.
+
+### `GET /api/organization.attachment?sessionId=…&attachmentId=…`
+
+Returns the image bytes for an image referenced by a message in the session's
+project (`content-type` from the stored reference). Only attachment ids present
+in that project's chat messages are served; unknown ids return
+`404 ORG_NOT_FOUND`. The plugin requires `ctx.attachments.readImage`.
 
 ## Project model and persistence
 
@@ -275,7 +291,8 @@ from the workspace registry on each request.
   messages, employeeId? (dm), createdAt, updatedAt }`.
 - **Message**: `{ id, role: "user" | "employee" | "system", senderId?,
   senderName?, text, at, kind?: "notice" | "plan" | "reply" | "error" | "ack",
-  jobId? }`. A chat keeps its most recent 400 messages.
+  jobId?, attachments?: [{ attachmentId, mediaType, bytes, width, height,
+  name?, originalDimensions? }] }`. A chat keeps its most recent 400 messages.
 - **Seeded organization**: six employees — 项目经理
   (`emp-project-manager`, root router), 产品经理 (`emp-product-manager`),
   UI 设计师 (`emp-ui-designer`), 前端开发 (`emp-frontend`), 后端开发
@@ -423,6 +440,11 @@ independent of DSH execution permissions.
   running employee delegates through `team_delegate`, the target employee is
   added to that job's `assigned` list, so the job strip reflects working
   subagents.
+- User image attachments become `ImageBlock`s in the acknowledgement request
+  and in the DM, mention, router planning/worker, and delegated-child prompts;
+  synthesis turns do not resend them because the employee's session already
+  holds the images. The custom OpenAI-compatible adapter resolves refs through
+  `ctx.attachments.readImage` and sends `image_url` content parts.
 - The plugin bundle declares the `organization-employee` agent preset, which
   enables DSH's `compaction-basic` automatic condensation and
   `tool-result-pruner` trimming without adding other tools. Every employee
@@ -440,7 +462,10 @@ employee name 60, role 40, duties/scope 4000, group name 60, group description
 300, team description 500, message 4000, chat history 400, jobs 24, router
 tasks 8, permission preset name 120, subagent depth 5, subagent count 12,
 delegation total per job 24, watchdog 10 minutes, acknowledgement timeout
-10 seconds and acknowledgement length 800 characters.
+10 seconds and acknowledgement length 800 characters. The browser limits one
+message to 8 images of at most 10 MB each and 20 MB in total; the store accepts
+at most 20 image references and the DSH attachment service enforces its own
+image limits.
 
 ## Browser contract
 
@@ -454,8 +479,11 @@ delegation total per job 24, watchdog 10 minutes, acknowledgement timeout
 - The panel has two views: **聊天** (default) and **团队**.
   - **聊天**: chat selector for `项目协作群` groups and DMs, chronological
     timeline (human right, AI left with avatar/name/role, system centered), and
-    a composer. `@` shows a clickable employee name strip; `@所有人` adds a
-    chip. Group create/edit/delete and member selection are available; DM
+    a composer with text, mention chips, image selection/paste (PNG, JPEG,
+    WebP, GIF), and pending-image previews. User messages with attachments
+    render thumbnails through `/api/organization.attachment`. `@` shows a
+    clickable employee name strip; `@所有人` adds a chip. Group create/edit/delete
+    and member selection are available; DM
     chats cannot be edited or deleted. AI messages offer an `打开会话` action
     that calls `employee.open` and then `ctx.uiWorkspace.openSession`. A
     progress pill is shown while a job is active. The browser polls `state`

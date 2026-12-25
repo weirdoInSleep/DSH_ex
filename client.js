@@ -16,6 +16,7 @@ window.__ModuleLoader__.load({
       groupSave: '/api/organization.group.save',
       groupDelete: '/api/organization.group.delete',
       chatDispatch: '/api/organization.chat.dispatch',
+      attachment: '/api/organization.attachment',
       teamSave: '/api/organization.team.save',
       employeeSave: '/api/organization.employee.save',
       employeeDelete: '/api/organization.employee.delete',
@@ -45,6 +46,13 @@ window.__ModuleLoader__.load({
     const DEFAULT_BASE_URL = 'https://api.deepseek.com';
     const DEFAULT_TEAM_NAME = 'AI 产品团队';
     const ALL_MENTION_TOKEN = '@所有人';
+    const IMAGE_MEDIA_TYPES = Object.freeze(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+    const IMAGE_LIMITS = Object.freeze({
+      count: 8,
+      fileBytes: 10 * 1024 * 1024,
+      totalBytes: 20 * 1024 * 1024,
+    });
+    const IMAGE_FALLBACK_TEXT = '[图片]';
     const DELEGATION_CHOICES = Object.freeze([
       Object.freeze({ value: 'none', label: '不能派活' }),
       Object.freeze({ value: 'reports', label: '只能派给直接下属' }),
@@ -294,6 +302,21 @@ window.__ModuleLoader__.load({
       return ROUTES.state + '?sessionId=' + encodeURIComponent(sessionId);
     }
 
+    function imageAttachmentUrl(sessionId, attachmentId) {
+      return ROUTES.attachment
+        + '?sessionId=' + encodeURIComponent(sessionId)
+        + '&attachmentId=' + encodeURIComponent(attachmentId);
+    }
+
+    function readImageFile(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => reject(new Error('读取图片失败'));
+        reader.readAsDataURL(file);
+      });
+    }
+
     function choiceLabel(choices, value, fallback) {
       const list = Array.isArray(choices) ? choices : [];
       for (let index = 0; index < list.length; index += 1) {
@@ -501,6 +524,14 @@ window.__ModuleLoader__.load({
       return svgIcon(size, [
         h('path', { d: 'M3.2 12.8l.65-2.9L10.9 2.8a1.05 1.05 0 0 1 1.5 0l.8.8a1.05 1.05 0 0 1 0 1.5L6.1 12.15 3.2 12.8z' }),
         h('path', { d: 'M9.7 4l2.3 2.3' }),
+      ]);
+    }
+
+    function iconImage(size) {
+      return svgIcon(size, [
+        h('rect', { x: '2.2', y: '3.2', width: '11.6', height: '9.6', rx: '1.6' }),
+        h('circle', { cx: '5.8', cy: '6.4', r: '1.1' }),
+        h('path', { d: 'M3.2 11.6l3-3 2 1.8 2.2-2.2 3.4 3.4' }),
       ]);
     }
 
@@ -1543,6 +1574,70 @@ window.__ModuleLoader__.load({
   min-width: 0;
 }
 .dsh-org-composer-count { flex: none; white-space: nowrap; }
+.dsh-org-fileinput { display: none; }
+.dsh-org-attachbtn { flex: none; margin-bottom: 1px; }
+.dsh-org-attachbtn:disabled { opacity: 0.4; cursor: default; }
+.dsh-org-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 1px;
+}
+.dsh-org-attachment {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  border: 1px solid var(--dsh-org-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--dsh-org-input-bg);
+}
+.dsh-org-attachment img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.dsh-org-attachment-remove {
+  -webkit-appearance: none;
+  appearance: none;
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  cursor: pointer;
+}
+.dsh-org-msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.dsh-org-msg-image-link {
+  display: block;
+  max-width: 190px;
+  border: 1px solid var(--dsh-org-border);
+  border-radius: 8px;
+  overflow: hidden;
+  text-decoration: none;
+}
+.dsh-org-msg-image {
+  display: block;
+  max-width: 100%;
+  max-height: 190px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
 
 /* generic state and skeleton */
 .dsh-org-state {
@@ -2684,8 +2779,14 @@ input.dsh-org-color {
     /* ------------------------------------------------------------------ */
 
     function ChatComposer(props) {
-      const { chat, employee, employees, draft, onDraftChange, onSend, sending, error } = props;
+      const {
+        chat, employee, employees, draft, onDraftChange, onSend, sending, error,
+        images, onImagesChange,
+      } = props;
       const textareaRef = useRef(null);
+      const imageInputRef = useRef(null);
+      const [imageError, setImageError] = useState(null);
+      const attachedImages = Array.isArray(images) ? images : [];
 
       useEffect(() => {
         const element = textareaRef.current;
@@ -2693,6 +2794,10 @@ input.dsh-org-color {
         element.style.height = 'auto';
         element.style.height = Math.min(element.scrollHeight, 140) + 'px';
       }, [draft]);
+
+      useEffect(() => {
+        setImageError(null);
+      }, [chat.id]);
 
       const memberIds = chat.kind === 'dm'
         ? (chat.employeeId ? [chat.employeeId] : (Array.isArray(chat.memberIds) ? chat.memberIds : []))
@@ -2738,10 +2843,71 @@ input.dsh-org-color {
         insertToken(ALL_MENTION_TOKEN + ' ');
       };
 
+      const applyImages = (nextImages) => {
+        if (typeof onImagesChange === 'function') onImagesChange(chat.id, nextImages);
+      };
+
+      const handleFiles = async (fileList) => {
+        if (sending) return;
+        const files = Array.from(fileList || []);
+        if (files.length === 0) return;
+        const current = Array.isArray(attachedImages) ? attachedImages.slice() : [];
+        const next = current.slice();
+        let total = next.reduce((sum, item) => sum + (Number(item && item.bytes) || 0), 0);
+        let failure = '';
+        for (const file of files) {
+          if (!file || !IMAGE_MEDIA_TYPES.includes(file.type)) {
+            failure = '仅支持 PNG、JPEG、WebP、GIF 图片';
+            continue;
+          }
+          if (file.size > IMAGE_LIMITS.fileBytes) {
+            failure = '单张图片不能超过 ' + Math.round(IMAGE_LIMITS.fileBytes / 1024 / 1024) + ' MB';
+            continue;
+          }
+          if (next.length >= IMAGE_LIMITS.count) {
+            failure = '单条消息最多 ' + IMAGE_LIMITS.count + ' 张图片';
+            break;
+          }
+          if (total + file.size > IMAGE_LIMITS.totalBytes) {
+            failure = '图片总大小不能超过 ' + Math.round(IMAGE_LIMITS.totalBytes / 1024 / 1024) + ' MB';
+            break;
+          }
+          try {
+            const dataUrl = await readImageFile(file);
+            const comma = dataUrl.indexOf(',');
+            if (comma < 0) {
+              failure = '读取图片失败';
+              continue;
+            }
+            next.push({
+              id: 'img-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+              name: file.name || 'image',
+              mediaType: file.type,
+              bytes: file.size,
+              data: dataUrl.slice(comma + 1),
+              previewUrl: dataUrl,
+            });
+            total += file.size;
+          } catch (readError) {
+            failure = errorMessage(readError);
+          }
+        }
+        setImageError(failure || null);
+        if (next.length !== current.length) applyImages(next);
+      };
+
+      const removeImage = (imageId) => {
+        const next = attachedImages.filter((image) => image && image.id !== imageId);
+        setImageError(null);
+        applyImages(next);
+      };
+
       const handleSend = () => {
         if (sending) return;
-        if (!draft || !draft.trim()) return;
-        onSend(chat.id, draft);
+        const text = typeof draft === 'string' ? draft : '';
+        if (!text.trim() && attachedImages.length === 0) return;
+        setImageError(null);
+        onSend(chat.id, text, attachedImages);
       };
 
       const handleKeyDown = (event) => {
@@ -2755,7 +2921,10 @@ input.dsh-org-color {
       const targetName = chat.kind === 'dm'
         ? ((employee && employee.name) || chat.name || '私信')
         : (chat.name || '群聊');
-      const canSend = !sending && typeof draft === 'string' && draft.trim().length > 0;
+      const canSend = !sending && (
+        (typeof draft === 'string' && draft.trim().length > 0) || attachedImages.length > 0
+      );
+      const shownError = error || imageError;
 
       return h('div', { className: 'dsh-org-composerwrap' },
         chat.kind === 'group' || orderedEmployees.length > 0
@@ -2794,8 +2963,47 @@ input.dsh-org-color {
               )),
             )
           : null,
-        error ? h('div', { className: 'dsh-org-composer-error', role: 'alert' }, error) : null,
+        shownError ? h('div', { className: 'dsh-org-composer-error', role: 'alert' }, shownError) : null,
+        attachedImages.length > 0
+          ? h('div', { className: 'dsh-org-attachments', 'aria-label': '待发送图片' },
+              attachedImages.map((image) => h('div', { key: image.id, className: 'dsh-org-attachment' },
+                h('img', { src: image.previewUrl, alt: image.name || '图片' }),
+                h('button', {
+                  type: 'button',
+                  className: 'dsh-org-attachment-remove',
+                  title: '移除图片',
+                  'aria-label': '移除图片',
+                  onClick: () => removeImage(image.id),
+                }, iconClose(9)),
+              )),
+            )
+          : null,
         h('div', { className: 'dsh-org-composer' },
+          h('input', {
+            ref: imageInputRef,
+            type: 'file',
+            accept: IMAGE_MEDIA_TYPES.join(','),
+            multiple: true,
+            className: 'dsh-org-fileinput',
+            tabIndex: -1,
+            'aria-hidden': 'true',
+            onChange: (event) => {
+              const files = event.target.files;
+              event.target.value = '';
+              if (files && files.length > 0) void handleFiles(files);
+            },
+          }),
+          h('button', {
+            type: 'button',
+            className: 'dsh-org-iconbtn dsh-org-iconbtn-sm dsh-org-attachbtn',
+            title: '添加图片',
+            'aria-label': '添加图片',
+            disabled: sending,
+            onMouseDown: (event) => event.preventDefault(),
+            onClick: () => {
+              if (imageInputRef.current) imageInputRef.current.click();
+            },
+          }, iconImage(15)),
           h('textarea', {
             ref: textareaRef,
             className: 'dsh-org-composerinput',
@@ -2807,6 +3015,14 @@ input.dsh-org-color {
             spellCheck: false,
             onChange: (event) => onDraftChange(chat.id, event.target.value),
             onKeyDown: handleKeyDown,
+            onPaste: (event) => {
+              if (sending) return;
+              const files = event.clipboardData && event.clipboardData.files;
+              if (files && files.length > 0) {
+                event.preventDefault();
+                void handleFiles(files);
+              }
+            },
           }),
           h('button', {
             type: 'button',
@@ -2818,7 +3034,7 @@ input.dsh-org-color {
           }, sending ? h(Spinner) : iconSend(16)),
         ),
         h('div', { className: 'dsh-org-composer-foot' },
-          h('span', { className: 'dsh-org-composer-hint' }, 'Enter 发送 · Shift+Enter 换行'),
+          h('span', { className: 'dsh-org-composer-hint' }, 'Enter 发送 · Shift+Enter 换行 · 可粘贴图片'),
           h('span', { className: 'dsh-org-composer-count' },
             (typeof draft === 'string' ? draft.length : 0) + ' / ' + LIMITS.message,
           ),
@@ -2832,6 +3048,7 @@ input.dsh-org-color {
         drafts, sending, composerError,
         onDraftChange, onSend, onOpenEmployee, openingId,
         onEditGroup, onNewGroup,
+        sessionId, images, onImagesChange,
       } = props;
       const scrollRef = useRef(null);
       const messages = Array.isArray(chat.messages) ? chat.messages : [];
@@ -2869,9 +3086,35 @@ input.dsh-org-color {
         const text = message && typeof message.text === 'string' ? message.text : '';
         const at = message ? message.at : undefined;
         if (role === 'user') {
+          const attachments = Array.isArray(message && message.attachments)
+            ? message.attachments.filter((item) => item && typeof item.attachmentId === 'string' && item.attachmentId)
+            : [];
+          const showImages = attachments.length > 0 && typeof sessionId === 'string' && sessionId;
+          const showText = Boolean(text) && !(showImages && text === IMAGE_FALLBACK_TEXT);
+          const imageNodes = showImages
+            ? h('div', { className: 'dsh-org-msg-images' }, attachments.map((attachment) => {
+                const src = imageAttachmentUrl(sessionId, attachment.attachmentId);
+                return h('a', {
+                  key: attachment.attachmentId,
+                  className: 'dsh-org-msg-image-link',
+                  href: src,
+                  target: '_blank',
+                  rel: 'noreferrer',
+                  title: attachment.name || '图片',
+                }, h('img', {
+                  className: 'dsh-org-msg-image',
+                  src,
+                  alt: attachment.name || '图片',
+                  loading: 'lazy',
+                }));
+              }))
+            : null;
           return h('div', { key, className: 'dsh-org-msg dsh-org-msg-user' },
             h('div', { className: 'dsh-org-msg-body' },
-              h('div', { className: 'dsh-org-bubble' }, h(MentionText, { text })),
+              h('div', { className: 'dsh-org-bubble' },
+                imageNodes,
+                showText ? h(MentionText, { text }) : null,
+              ),
               h('div', { className: 'dsh-org-msg-foot' },
                 h('span', { className: 'dsh-org-msg-time', title: formatFullTime(at) }, formatMessageTime(at)),
               ),
@@ -2994,7 +3237,9 @@ input.dsh-org-color {
           employee,
           employees,
           draft,
+          images,
           onDraftChange,
+          onImagesChange,
           onSend,
           sending,
           error: composerError || null,
@@ -4343,6 +4588,7 @@ input.dsh-org-color {
       const [view, setView] = useState('chat');
       const [activeChatId, setActiveChatId] = useState(null);
       const [drafts, setDrafts] = useState({});
+      const [imageDrafts, setImageDrafts] = useState({});
       const [sendingChats, setSendingChats] = useState({});
       const [composerErrors, setComposerErrors] = useState({});
       const [openingId, setOpeningId] = useState(null);
@@ -4461,6 +4707,7 @@ input.dsh-org-color {
         setView('chat');
         setActiveChatId(null);
         setDrafts({});
+        setImageDrafts({});
         setSendingChats({});
         setComposerErrors({});
         setOpeningId(null);
@@ -4519,9 +4766,12 @@ input.dsh-org-color {
         };
       }, []);
 
-      const sendMessage = async (chatId, rawText) => {
+      const sendMessage = async (chatId, rawText, rawImages) => {
         const text = typeof rawText === 'string' ? rawText.trim() : '';
-        if (!text || !hasSession) return;
+        const images = Array.isArray(rawImages)
+          ? rawImages.filter((image) => image && image.mediaType && image.data)
+          : [];
+        if ((!text && images.length === 0) || !hasSession) return;
         const sid = sessionIdValue;
         setSendingChats((previous) => Object.assign({}, previous, { [chatId]: true }));
         setComposerErrors((previous) => {
@@ -4531,7 +4781,15 @@ input.dsh-org-color {
           return next;
         });
         try {
-          const data = await apiRequest(ROUTES.chatDispatch, { chatId, text, sessionId: sid });
+          const payload = { chatId, text, sessionId: sid };
+          if (images.length > 0) {
+            payload.images = images.map((image) => ({
+              mediaType: image.mediaType,
+              data: image.data,
+              ...(image.name ? { name: image.name } : {}),
+            }));
+          }
+          const data = await apiRequest(ROUTES.chatDispatch, payload);
           if (activeSessionRef.current !== sid) return;
           applySnapshot(data, sid);
           if (data && data.job && data.job.id) {
@@ -4539,17 +4797,27 @@ input.dsh-org-color {
               previous.filter((job) => !job || job.id !== data.job.id),
             ).slice(0, 24));
           }
-          setDrafts((previous) => {
-            const current = previous[chatId];
-            if (typeof current !== 'string') return previous;
-            if (current === rawText) return Object.assign({}, previous, { [chatId]: '' });
-            if (current.indexOf(rawText) === 0) {
-              const rest = current.slice(rawText.length);
-              if (rest.trim() === '') return Object.assign({}, previous, { [chatId]: '' });
-              return Object.assign({}, previous, { [chatId]: rest.replace(/^[ \t\r\n]+/, '') });
-            }
-            return previous;
-          });
+          if (typeof rawText === 'string' && rawText.length > 0) {
+            setDrafts((previous) => {
+              const current = previous[chatId];
+              if (typeof current !== 'string') return previous;
+              if (current === rawText) return Object.assign({}, previous, { [chatId]: '' });
+              if (current.indexOf(rawText) === 0) {
+                const rest = current.slice(rawText.length);
+                if (rest.trim() === '') return Object.assign({}, previous, { [chatId]: '' });
+                return Object.assign({}, previous, { [chatId]: rest.replace(/^[ \t\r\n]+/, '') });
+              }
+              return previous;
+            });
+          }
+          if (images.length > 0) {
+            setImageDrafts((previous) => {
+              if (!previous[chatId]) return previous;
+              const next = Object.assign({}, previous);
+              delete next[chatId];
+              return next;
+            });
+          }
           refresh();
         } catch (error) {
           if (activeSessionRef.current !== sid) return;
@@ -4678,6 +4946,15 @@ input.dsh-org-color {
         setDrafts((previous) => Object.assign({}, previous, { [chatId]: text }));
       };
 
+      const updateChatImages = (chatId, images) => {
+        setImageDrafts((previous) => {
+          const next = Object.assign({}, previous);
+          if (!Array.isArray(images) || images.length === 0) delete next[chatId];
+          else next[chatId] = images;
+          return next;
+        });
+      };
+
       const statusBusy = activeJobs.length > 0;
       let statusText = '空闲';
       if (!hasSession) statusText = '未绑定';
@@ -4792,6 +5069,7 @@ input.dsh-org-color {
           activeChat
             ? h(ChatDetail, {
                 chat: activeChat,
+                sessionId: sessionIdValue,
                 employee: activeChat.kind === 'dm' && activeChat.employeeId
                   ? employeesById.get(activeChat.employeeId) || null
                   : null,
@@ -4799,9 +5077,11 @@ input.dsh-org-color {
                 employeesById,
                 jobs: currentJobs,
                 drafts,
+                images: imageDrafts[activeChat.id] || [],
                 sending: Boolean(sendingChats[activeChat.id]),
                 composerError: composerErrors[activeChat.id] || null,
                 onDraftChange: updateDraft,
+                onImagesChange: updateChatImages,
                 onSend: sendMessage,
                 onOpenEmployee: openEmployeeSession,
                 openingId,

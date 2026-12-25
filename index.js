@@ -14,7 +14,16 @@ import { API, LIMITS, OrgError } from './src/contracts.js'
 import { createOrganizationOrchestrator } from './src/orchestrator.js'
 import { createProjectManager } from './src/projects.js'
 
-export const inject = ['connection', 'agents', 'agentPresets', 'llm', 'sessionTitle', 'workspaceRegistry', 'permissionPresets']
+export const inject = [
+  'connection',
+  'agents',
+  'agentPresets',
+  'attachments',
+  'llm',
+  'sessionTitle',
+  'workspaceRegistry',
+  'permissionPresets',
+]
 
 const JSON_HEADERS = Object.freeze({
   'content-type': 'application/json; charset=utf-8',
@@ -83,6 +92,63 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
       throw new OrgError(`${label}不能为空`, 400)
     }
     return value.trim()
+  }
+
+  function imageService() {
+    const service = ctx.attachments
+    return service
+      && typeof service.admitPromptContent === 'function'
+      && typeof service.readImage === 'function'
+      ? service
+      : null
+  }
+
+  async function admitImages(rawImages) {
+    if (rawImages === undefined || rawImages === null) return []
+    if (!Array.isArray(rawImages)) throw new OrgError('图片列表格式无效', 400, 'ORG_BAD_IMAGE')
+    if (rawImages.length === 0) return []
+    const service = imageService()
+    if (!service) throw new OrgError('当前环境未启用图片附件服务。', 503, 'ORG_IMAGES_UNAVAILABLE')
+    const parts = rawImages.map((raw, index) => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new OrgError(`第 ${index + 1} 张图片格式无效`, 400, 'ORG_BAD_IMAGE')
+      }
+      let mediaType = typeof raw.mediaType === 'string' ? raw.mediaType.trim() : ''
+      let data = typeof raw.data === 'string' ? raw.data.trim() : ''
+      if (data.startsWith('data:')) {
+        const comma = data.indexOf(',')
+        if (comma > 5) {
+          if (!mediaType) mediaType = data.slice(5, comma).split(';')[0].trim()
+          data = data.slice(comma + 1)
+        }
+      }
+      if (!mediaType || !data) throw new OrgError(`第 ${index + 1} 张图片内容无效`, 400, 'ORG_BAD_IMAGE')
+      const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 255) : undefined
+      return { type: 'image', mediaType, data, ...(name ? { name } : {}) }
+    })
+    try {
+      const admitted = await service.admitPromptContent(parts)
+      return admitted
+        .filter((part) => part && part.type === 'image' && part.attachment)
+        .map((part) => part.attachment)
+    } catch (error) {
+      throw new OrgError(
+        `图片校验失败：${error instanceof Error ? error.message : String(error)}`,
+        400,
+        'ORG_BAD_IMAGE',
+      )
+    }
+  }
+
+  function findMessageImage(state, attachmentId) {
+    for (const chat of Array.isArray(state?.chats) ? state.chats : []) {
+      for (const message of Array.isArray(chat?.messages) ? chat.messages : []) {
+        for (const attachment of Array.isArray(message?.attachments) ? message.attachments : []) {
+          if (attachment && attachment.attachmentId === attachmentId) return attachment
+        }
+      }
+    }
+    return null
   }
 
   function permissionService() {
@@ -436,9 +502,37 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
       const sessionId = requireString(body.sessionId, '会话 ID')
       const { runtime } = await projectContext(sessionId)
       const chatId = requireString(body.chatId, '会话 ID')
-      if (typeof body.text !== 'string') throw new OrgError('消息内容必须是字符串', 400)
-      const job = runtime.orchestrator.dispatch(chatId, body.text)
+      if (body.text !== undefined && typeof body.text !== 'string') {
+        throw new OrgError('消息内容必须是字符串', 400)
+      }
+      const images = await admitImages(body.images)
+      const job = runtime.orchestrator.dispatch(chatId, typeof body.text === 'string' ? body.text : '', images)
       return json({ ok: true, job })
+    },
+
+    async attachment(request) {
+      const url = new URL(request.url, 'http://localhost')
+      const sessionId = requireString(url.searchParams.get('sessionId'), '会话 ID')
+      const attachmentId = requireString(url.searchParams.get('attachmentId'), '附件 ID')
+      const { runtime } = await projectContext(sessionId)
+      const ref = findMessageImage(runtime.store.getRawState(), attachmentId)
+      if (!ref) throw new OrgError('图片不存在', 404, 'ORG_NOT_FOUND')
+      const service = imageService()
+      if (!service) throw new OrgError('当前环境未启用图片附件服务。', 503, 'ORG_IMAGES_UNAVAILABLE')
+      let stored
+      try {
+        stored = await service.readImage(ref, request.signal)
+      } catch (error) {
+        throw new OrgError(`图片读取失败：${error instanceof Error ? error.message : String(error)}`, 404, 'ORG_NOT_FOUND')
+      }
+      return new Response(Buffer.from(stored.data), {
+        status: 200,
+        headers: {
+          'content-type': ref.mediaType,
+          'content-length': String(ref.bytes),
+          'cache-control': 'private, max-age=31536000, immutable',
+        },
+      })
     },
   }
 
@@ -452,6 +546,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
     { path: API.groupSave, methods: ['POST'], handler: handlers.groupSave },
     { path: API.groupDelete, methods: ['POST'], handler: handlers.groupDelete },
     { path: API.dispatch, methods: ['POST'], handler: handlers.dispatch },
+    { path: API.attachment, methods: ['GET'], handler: handlers.attachment },
   ]
 
   function registerRoutes() {

@@ -147,6 +147,9 @@ export function createOrganizationOrchestrator({
   const adapter = createOrgAdapter({
     getEmployee: (id) => store.getEmployee(id),
     projectId,
+    readImage: typeof ctx.attachments?.readImage === 'function'
+      ? (ref) => ctx.attachments.readImage(ref)
+      : undefined,
   })
 
   function log(level, ...args) {
@@ -326,6 +329,7 @@ export function createOrganizationOrchestrator({
       chain: [...context.chain, target.id],
       allowDelegation: true,
       remainingDepth: Math.min(target.subagentDepth, context.remainingDepth - 1, LIMITS.depth),
+      images: runtime.attachments,
     }
     const prompt = [
       `同事 ${caller.name}${caller.role ? `（${caller.role}）` : ''} 在团队协作中请你协助完成下面的子任务。`,
@@ -697,10 +701,13 @@ export function createOrganizationOrchestrator({
 
         const startIndex = agent.session.snapshotEvents().length
         if (agent.status === 'running') await agent.whenIdle()
+        const imageBlocks = (Array.isArray(meta.images) ? meta.images : [])
+          .filter((attachment) => attachment && typeof attachment === 'object')
+          .map((attachment) => ({ type: 'image', attachment }))
         const message = {
           id: randomUUID(),
           role: 'user',
-          content: [{ type: 'text', text: prompt }],
+          content: [...imageBlocks, { type: 'text', text: prompt }],
           source: { kind: 'user' },
         }
         contexts.set(agent, meta)
@@ -755,7 +762,10 @@ export function createOrganizationOrchestrator({
         : message.role === 'system'
           ? '系统'
           : message.senderName || 'AI 员工'
-      const line = `${who}：${truncate(message.text, 500)}`
+      const imageNote = message.role === 'user' && Array.isArray(message.attachments) && message.attachments.length > 0
+        ? `（附 ${message.attachments.length} 张图片）`
+        : ''
+      const line = `${who}：${truncate(message.text, 500)}${imageNote}`
       if (total + line.length > MAX_TRANSCRIPT_CHARS) break
       lines.unshift(line)
       total += line.length + 1
@@ -813,6 +823,9 @@ export function createOrganizationOrchestrator({
       colleagues,
       role,
       `用户最新消息：${plan.userText}`,
+      Array.isArray(plan.attachments) && plan.attachments.length > 0
+        ? `用户消息附带 ${plan.attachments.length} 张图片（图片内容已随消息提供）。`
+        : '',
       '请立刻输出一条简短的收到确认，必须满足：',
       '1. 第一句先明确写出「需求明确」或「需求需确认」；不明确时指出最多 1-2 个关键缺口，可以直接向用户提问。',
       `2. 说明你接下来准备做什么${coordinator ? '、准备安排哪些同事' : ''}；如果不明确，说明你会先按什么假设推进，或请用户补充。`,
@@ -840,7 +853,7 @@ export function createOrganizationOrchestrator({
     return selection
   }
 
-  async function requestAckReply(employee, system, input) {
+  async function requestAckReply(employee, system, input, images = []) {
     if (!ctx.llm || typeof ctx.llm.stream !== 'function') {
       throw new Error('LLM 服务不可用')
     }
@@ -855,10 +868,16 @@ export function createOrganizationOrchestrator({
     })
     const collect = (async () => {
       let text = ''
+      const content = [
+        ...(Array.isArray(images) ? images : [])
+          .filter((attachment) => attachment && typeof attachment === 'object')
+          .map((attachment) => ({ type: 'image', attachment })),
+        { type: 'text', text: input },
+      ]
       for await (const chunk of ctx.llm.stream({
         ...ackModelSelectionFor(employee),
         system,
-        messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
+        messages: [{ role: 'user', content }],
         signal: controller.signal,
       })) {
         if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
@@ -898,7 +917,7 @@ export function createOrganizationOrchestrator({
             targets.coordinator,
             targets.allMention,
           )
-          return { employee, text: await requestAckReply(employee, system, input) }
+          return { employee, text: await requestAckReply(employee, system, input, plan.attachments) }
         } catch (error) {
           log('warn', `生成确认回复失败（${employee.name}）：${errorMessage(error)}`)
           return { employee, text: fallbackAckText(targets.coordinator, targets.allMention) }
@@ -1047,6 +1066,7 @@ export function createOrganizationOrchestrator({
       chain: [router.id],
       allowDelegation: false,
       remainingDepth: 0,
+      images: runtime.attachments,
       // Router planning is an internal step; keep the raw planning JSON out
       // of the group chat and only post the formatted plan notice below.
       postReply: false,
@@ -1090,6 +1110,7 @@ export function createOrganizationOrchestrator({
         chain: [employee.id],
         allowDelegation: true,
         remainingDepth: Math.min(employee.subagentDepth, LIMITS.depth),
+        images: runtime.attachments,
       }
       try {
         const reply = await runEmployeeTask(employee.id, prompt, workerMeta)
@@ -1153,6 +1174,7 @@ export function createOrganizationOrchestrator({
         chain: [employee.id],
         allowDelegation: true,
         remainingDepth: Math.min(employee.subagentDepth, LIMITS.depth),
+        images: runtime.attachments,
       }
       try {
         return await runEmployeeTask(employee.id, prompt, meta)
@@ -1181,6 +1203,7 @@ export function createOrganizationOrchestrator({
       chain: [employee.id],
       allowDelegation: true,
       remainingDepth: Math.min(employee.subagentDepth, LIMITS.depth),
+      images: runtime.attachments,
     }
     await runEmployeeTask(employee.id, prompt, meta)
     await waitForDelegations(runtime)
@@ -1201,6 +1224,7 @@ export function createOrganizationOrchestrator({
       chain: [employee.id],
       allowDelegation: false,
       remainingDepth: 0,
+      images: [],
     }
     await runEmployeeTask(employee.id, synthesisPrompt, synthesisMeta)
   }
@@ -1232,6 +1256,7 @@ export function createOrganizationOrchestrator({
       active: new Set(),
       pendingDelegations: new Set(),
       delegatedResults: [],
+      attachments: Array.isArray(plan.attachments) ? plan.attachments : [],
     }
     if (plan.mode === 'dm') {
       await runDmJob(job, chat, plan, runtime)
@@ -1359,12 +1384,16 @@ export function createOrganizationOrchestrator({
   /**
    * Append the user message, create a queued job and return it immediately.
    */
-  function dispatch(chatId, text) {
+  function dispatch(chatId, text, attachments = []) {
     if (disposed) throw new OrgError('组织插件正在卸载。', 503)
     if (!isNonEmptyString(chatId)) throw new OrgError('会话 ID 无效', 400)
     if (typeof text !== 'string') throw new OrgError('消息内容必须是字符串', 400)
+    if (attachments !== undefined && !Array.isArray(attachments)) {
+      throw new OrgError('图片附件格式无效', 400, 'ORG_BAD_ATTACHMENT')
+    }
+    const imageRefs = Array.isArray(attachments) ? attachments : []
     const body = text.trim()
-    if (!body) throw new OrgError('消息内容不能为空', 400)
+    if (!body && imageRefs.length === 0) throw new OrgError('消息内容不能为空', 400)
     if (body.length > LIMITS.message) throw new OrgError(`消息内容不能超过 ${LIMITS.message} 个字符`, 400)
 
     const chat = store.getChat(chatId)
@@ -1400,7 +1429,11 @@ export function createOrganizationOrchestrator({
       }
     }
 
-    const created = store.appendMessage(chatId, { role: 'user', text: body })
+    const created = store.appendMessage(chatId, {
+      role: 'user',
+      text: body || '[图片]',
+      ...(imageRefs.length > 0 ? { attachments: imageRefs } : {}),
+    })
     const job = {
       id: `job-${++jobSequence}-${randomUUID().slice(0, 8)}`,
       chatId,
@@ -1411,6 +1444,7 @@ export function createOrganizationOrchestrator({
     }
     plan.userText = created.text
     plan.userMessageId = created.id
+    plan.attachments = Array.isArray(created.attachments) ? created.attachments : []
     if (plan.mode === 'dm') {
       job.assigned = [chat.employeeId]
       job.taskTitles = [compactTitle(created.text)]
