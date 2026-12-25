@@ -417,7 +417,7 @@ test('invalid router JSON falls back to a direct reply without leaking the plan 
   assert.ok(!messages.some((message) => message.kind === 'plan'))
 })
 
-test('team_delegate runs a nested worker even when the caller has a custom API key', async (t) => {
+test('team_delegate runs a nested worker in a group chat even when the caller has a custom API key', async (t) => {
   const h = createHarness({
     employees: {
       'emp-frontend': {
@@ -428,7 +428,6 @@ test('team_delegate runs a nested worker even when the caller has a custom API k
     },
     respond({ agent, employee, text }) {
       if (employee?.id === 'emp-frontend') {
-        if (text.includes('请向用户汇总结果')) return '前端汇总：后端已返回接口字段。'
         const tool = agent._tools.get('team_delegate')
         assert.ok(tool, 'team_delegate is available to the employee')
         const result = tool.execute(
@@ -452,7 +451,7 @@ test('team_delegate runs a nested worker even when the caller has a custom API k
   t.after(cleanup(h))
   h.orchestrator.employeeSaved('emp-frontend')
 
-  const job = h.orchestrator.dispatch('dm-emp-frontend', '请完成登录页并确认接口字段')
+  const job = h.orchestrator.dispatch('group-main', '@前端开发 请完成登录页并确认接口字段')
   const finished = await waitJob(h, job.id)
   assert.equal(finished.status, 'done')
   assert.deepEqual(finished.assigned, ['emp-frontend', 'emp-backend'])
@@ -473,11 +472,10 @@ test('team_delegate runs a nested worker even when the caller has a custom API k
   })
   assert.equal('reasoningEffort' in frontendSelection.selection, false)
 
-  const messages = chatMessages(h, 'dm-emp-frontend')
+  const messages = chatMessages(h, 'group-main')
   const texts = messages.map((message) => message.text)
   assert.ok(texts.some((text) => text.includes('后端接口字段：username, password')))
   assert.ok(texts.some((text) => text.includes('前端已派单：后端开发（提供接口字段），dispatched=true')))
-  assert.ok(texts.some((text) => text.includes('前端汇总：后端已返回接口字段。')))
   const frontendReply = messages.find((message) => (
     message.role === 'employee' && message.senderId === 'emp-frontend' && message.kind === 'reply'
   ))
@@ -498,7 +496,6 @@ test('employee depth=0 blocks nested delegation and reports the limit as a tool 
     },
     respond({ agent, employee, text }) {
       if (employee?.id === 'emp-frontend') {
-        if (text.includes('请向用户汇总结果')) return '前端汇总完成'
         const tool = agent._tools.get('team_delegate')
         return tool.execute(
           { employeeId: 'emp-backend', title: '接口', task: '给出接口定义。' },
@@ -510,11 +507,11 @@ test('employee depth=0 blocks nested delegation and reports the limit as a tool 
   })
   t.after(cleanup(h))
 
-  const job = h.orchestrator.dispatch('dm-emp-frontend', '请自己完成')
+  const job = h.orchestrator.dispatch('group-main', '@前端开发 请自己完成')
   const finished = await waitJob(h, job.id)
   assert.equal(finished.status, 'done')
   assert.equal(h.store.getEmployee('emp-backend').sessionId, null)
-  const reply = chatMessages(h, 'dm-emp-frontend')
+  const reply = chatMessages(h, 'group-main')
     .find((message) => (
       message.role === 'employee' && message.senderId === 'emp-frontend' && message.kind === 'reply'
     ))
@@ -537,7 +534,6 @@ test('employee subagentCount limits how many direct children one turn can delega
     },
     respond({ agent, employee, text }) {
       if (employee?.id === 'emp-frontend') {
-        if (text.includes('请向用户汇总结果')) return '前端汇总完成'
         const tool = agent._tools.get('team_delegate')
         return tool.execute(
           { employeeId: 'emp-backend', title: '接口', task: '给出接口定义。' },
@@ -552,10 +548,10 @@ test('employee subagentCount limits how many direct children one turn can delega
   })
   t.after(cleanup(h))
 
-  const job = h.orchestrator.dispatch('dm-emp-frontend', '请自己完成')
+  const job = h.orchestrator.dispatch('group-main', '@前端开发 请自己完成')
   const finished = await waitJob(h, job.id)
   assert.equal(finished.status, 'done')
-  const reply = chatMessages(h, 'dm-emp-frontend')
+  const reply = chatMessages(h, 'group-main')
     .find((message) => (
       message.role === 'employee' && message.senderId === 'emp-frontend' && message.kind === 'reply'
     ))
@@ -690,7 +686,6 @@ test('reports delegation allows direct reports but rejects indirect reports', as
     },
     respond({ agent, employee, text }) {
       if (employee?.id === 'emp-project-manager') {
-        if (text.includes('请向用户汇总结果')) return '项目经理汇总完成'
         const tool = agent._tools.get('team_delegate')
         return tool.execute(
           { employeeId: 'emp-product-manager', title: '需求拆解', task: '请拆解这个需求。' },
@@ -705,10 +700,10 @@ test('reports delegation allows direct reports but rejects indirect reports', as
   })
   t.after(cleanup(h))
 
-  const job = h.orchestrator.dispatch('dm-emp-project-manager', '请安排工作')
+  const job = h.orchestrator.dispatch('group-main', '@项目经理 请安排工作')
   const finished = await waitJob(h, job.id)
   assert.equal(finished.status, 'done')
-  const reply = chatMessages(h, 'dm-emp-project-manager')
+  const reply = chatMessages(h, 'group-main')
     .find((message) => (
       message.role === 'employee' && message.senderId === 'emp-project-manager' && message.kind === 'reply'
     ))
@@ -988,7 +983,7 @@ test('rejects a delegation to an employee who is busy in another job', async (t)
         entered()
         return gate.then(() => '后端任务完成')
       }
-      if (employee?.id === 'emp-project-manager' && text.includes('用户消息：请委派后端')) {
+      if (employee?.id === 'emp-project-manager' && text.includes('用户消息：@项目经理 请委派后端')) {
         const tool = agent._tools.get('team_delegate')
         return tool.execute(
           { employeeId: 'emp-backend', title: '并行委派', task: '请同时处理。' },
@@ -1002,11 +997,11 @@ test('rejects a delegation to an employee who is busy in another job', async (t)
 
   const backendJob = h.orchestrator.dispatch('dm-emp-backend', '占住后端')
   await arrived
-  const pmJob = h.orchestrator.dispatch('dm-emp-project-manager', '请委派后端')
+  const pmJob = h.orchestrator.dispatch('group-main', '@项目经理 请委派后端')
   const pmFinished = await waitJob(h, pmJob.id)
   assert.equal(pmFinished.status, 'done')
-  const reply = chatMessages(h, 'dm-emp-project-manager')
-    .find((message) => message.kind === 'reply')
+  const reply = chatMessages(h, 'group-main')
+    .find((message) => message.kind === 'reply' && message.senderId === 'emp-project-manager')
   assert.ok(reply)
   const result = JSON.parse(reply.text)
   assert.equal(result.ok, false)
@@ -1027,7 +1022,7 @@ test('releases the delegating employee so a follow-up can run while delegated wo
   })
   const h = createHarness({
     respond({ agent, employee, text }) {
-      if (employee?.id === 'emp-project-manager' && text.includes('用户消息：先派单')) {
+      if (employee?.id === 'emp-project-manager' && text.includes('用户消息：@项目经理 先派单')) {
         const tool = agent._tools.get('team_delegate')
         return tool.execute(
           { employeeId: 'emp-backend', title: '后台任务', task: '请处理后台任务。' },
@@ -1038,21 +1033,18 @@ test('releases the delegating employee so a follow-up can run while delegated wo
         enteredBackend()
         return backendGate.then(() => '后端后台结果')
       }
-      if (employee?.id === 'emp-project-manager' && text.includes('用户消息：后续问题')) {
+      if (employee?.id === 'emp-project-manager' && text.includes('用户消息：@项目经理 后续问题')) {
         return '后续问题已答复'
-      }
-      if (employee?.id === 'emp-project-manager' && text.includes('请向用户汇总结果')) {
-        return '已汇总后端结果'
       }
       return baseRespond({ text, employee })
     },
   })
   t.after(cleanup(h))
 
-  const first = h.orchestrator.dispatch('dm-emp-project-manager', '先派单')
+  const first = h.orchestrator.dispatch('group-main', '@项目经理 先派单')
   await backendArrived
   await waitFor(
-    () => chatMessages(h, 'dm-emp-project-manager')
+    () => chatMessages(h, 'group-main')
       .some((message) => message.kind === 'reply' && message.text === '已安排后端处理'),
     'delegating reply',
   )
@@ -1062,21 +1054,70 @@ test('releases the delegating employee so a follow-up can run while delegated wo
   )
   assert.equal(h.orchestrator.listJobs().find((item) => item.id === first.id).status, 'running')
 
-  const second = h.orchestrator.dispatch('dm-emp-project-manager', '后续问题')
+  const second = h.orchestrator.dispatch('group-main', '@项目经理 后续问题')
   const secondFinished = await waitJob(h, second.id)
   assert.equal(secondFinished.status, 'done')
-  assert.ok(chatMessages(h, 'dm-emp-project-manager')
+  assert.ok(chatMessages(h, 'group-main')
     .some((message) => message.kind === 'reply' && message.text === '后续问题已答复'))
   assert.equal(h.orchestrator.listJobs().find((item) => item.id === first.id).status, 'running')
 
   releaseBackend()
   const firstFinished = await waitJob(h, first.id)
   assert.equal(firstFinished.status, 'done')
-  assert.ok(chatMessages(h, 'dm-emp-project-manager')
+  assert.ok(chatMessages(h, 'group-main')
     .some((message) => message.kind === 'reply' && message.text === '后端后台结果'))
-  assert.ok(chatMessages(h, 'dm-emp-project-manager')
-    .some((message) => message.kind === 'reply' && message.text === '已汇总后端结果'))
   assert.ok(firstFinished.assigned.includes('emp-backend'))
+})
+
+test('private chats stay 1:1: mentions and delegation cannot pull in other employees', async (t) => {
+  let seenPrompt = ''
+  const h = createHarness({
+    employees: {
+      'emp-project-manager': {
+        orgPermissions: { delegation: 'subtree', delegateTo: [], chatVisibility: 'all' },
+      },
+    },
+    respond({ agent, employee, text }) {
+      if (employee?.id === 'emp-project-manager') {
+        seenPrompt = text
+        const tool = agent._tools.get('team_delegate')
+        assert.ok(tool, 'team_delegate is still mounted on the employee session')
+        return tool.execute(
+          { employeeId: 'emp-backend', title: '越权委派', task: '请处理。' },
+          { agent },
+        ).then((value) => (value.ok ? '意外委派成功' : `委派失败：${value.error}`))
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+  h.store.appendMessage('dm-emp-project-manager', {
+    role: 'employee',
+    senderId: 'emp-backend',
+    senderName: '后端开发',
+    text: '旧的后端消息',
+    kind: 'reply',
+  })
+
+  const job = h.orchestrator.dispatch('dm-emp-project-manager', '@后端开发 请处理')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  assert.deepEqual(finished.assigned, ['emp-project-manager'])
+  assert.equal(h.store.getEmployee('emp-backend').sessionId, null)
+  assert.equal(h.live.size, 1)
+
+  assert.match(seenPrompt, /私聊（1:1）/)
+  assert.doesNotMatch(seenPrompt, /旧的后端消息/)
+  const latest = chatMessages(h, 'dm-emp-project-manager').slice(-3)
+  assert.deepEqual(
+    latest.map((message) => (message.role === 'user' ? 'user' : message.kind)),
+    ['user', 'ack', 'reply'],
+  )
+  assert.ok(latest.every((message) => (
+    message.role === 'user' || message.senderId === 'emp-project-manager'
+  )))
+  assert.match(latest[2].text, /私聊.*不支持委派/)
+  assert.equal(h.ackRequests.length, 1)
 })
 
 test('mounts the employee agent preset so DSH context compaction applies', async (t) => {

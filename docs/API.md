@@ -212,7 +212,9 @@ Body: `{ "sessionId": "…", "chatId": "…", "text": "…", "images"?: [{ "medi
   acknowledgement and never blocks the job.
 - A job's prompt transcript includes the conversation before its user message
   and the messages between that user message and the next user message, so
-  later queued messages do not leak into earlier jobs.
+  later queued messages do not leak into earlier jobs. In a DM, the transcript
+  only includes the user, the DM employee, and system notices; legacy messages
+  authored by other employees are excluded.
 - `text` must be a trimmed string of at most 4000 characters; it may be empty
   only when `images` is non-empty, in which case the stored message text is
   `[图片]`.
@@ -230,7 +232,10 @@ Body: `{ "sessionId": "…", "chatId": "…", "text": "…", "images"?: [{ "medi
   employee in the group and takes precedence: a message containing `@所有人`
   along with an inaccessible explicit mention is not rejected and dispatches to
   all eligible employees.
-- DM chat: the DM's employee runs the task directly.
+- DM chat: the DM's employee runs the task directly with delegation disabled.
+  Mentions inside a DM message are not routed and no other employee is added to
+  `assigned`; calling `team_delegate` returns `403 ORG_DM_NO_DELEGATION`. No
+  extra synthesis turn is run for DMs.
 - `job = { id, chatId, status, assigned, taskTitles, startedAt, completedAt?, error? }`
   with status `queued | running | done | failed`.
 - Chat missing: `404 ORG_NOT_FOUND`; DM's employee missing:
@@ -372,7 +377,8 @@ independent of DSH execution permissions.
   apply (depth `ORG_DEPTH_LIMIT`, per-caller `ORG_COUNT_LIMIT`, per-job
   `ORG_JOB_LIMIT` = 24 total delegations, cycle `ORG_DELEGATION_CYCLE`, busy
   target `ORG_EMPLOYEE_BUSY`). Delegation is available only inside an
-  organization task context (`ORG_DELEGATION_DISABLED` otherwise).
+  organization task context (`ORG_DELEGATION_DISABLED` otherwise); DM tasks
+  reject it with `403 ORG_DM_NO_DELEGATION`.
 - Employee subagent bounds: `subagentDepth` 0–5, `subagentCount` 1–12.
 
 ## Orchestration summary (host)
@@ -402,7 +408,7 @@ independent of DSH execution permissions.
 - The router is the team's `routerEmployeeId` when that employee is eligible;
   otherwise the first eligible root, otherwise the first eligible employee.
   Groups without eligible employees cannot be dispatched into.
-- Workers collaborate through the `team_delegate` tool, which enforces the
+- Group workers collaborate through the `team_delegate` tool, which enforces the
   caller's `orgPermissions`, depth and per-employee child count, blocks cycles
   and busy targets, and enforces the per-job delegation budget. Delegation is
   asynchronous: the tool immediately returns
@@ -414,12 +420,12 @@ independent of DSH execution permissions.
   watchdog aborts a stuck employee turn after ten minutes by default (the
   timeout is configurable through `createOrganizationOrchestrator`; `0`
   disables it).
-- DM jobs run one extra synthesis turn for the DM employee after background
-  delegations settle, using the collected delegated results. Router-mode
-  synthesis also appends delegated results to the worker results it receives.
-  Mention jobs wait for delegated results but do not add a separate synthesis
-  turn. The `team_delegate` receipt is not a result; prompts tell employees not
-  to wait for or invent child results.
+- DM jobs are strictly 1:1: the DM employee is the only target, delegation is
+  rejected, and no synthesis turn follows. Router-mode synthesis appends
+  delegated results to the worker results it receives. Mention jobs wait for
+  delegated results but do not add a separate synthesis turn. The
+  `team_delegate` receipt is not a result; prompts tell employees not to wait
+  for or invent child results.
 - Employees configured with a non-empty `apiKey` use a dynamically registered
   OpenAI-compatible LLM adapter. The provider id is
   `org-<sha256(projectId) first 10 hex>-<employeeId>`, so providers are isolated
@@ -437,9 +443,9 @@ independent of DSH execution permissions.
   per employee; busy delegation targets are rejected with
   `409 ORG_EMPLOYEE_BUSY`. Completed jobs are trimmed to keep at most 24.
 - `job.assigned` starts with the DM, mentioned, or planned employees. When a
-  running employee delegates through `team_delegate`, the target employee is
-  added to that job's `assigned` list, so the job strip reflects working
-  subagents.
+  running employee in a group task delegates through `team_delegate`, the
+  target employee is added to that job's `assigned` list, so the job strip
+  reflects working subagents. In a DM, `assigned` contains only the DM employee.
 - User image attachments become `ImageBlock`s in the acknowledgement request
   and in the DM, mention, router planning/worker, and delegated-child prompts;
   synthesis turns do not resend them because the employee's session already
@@ -479,9 +485,11 @@ image limits.
 - The panel has two views: **聊天** (default) and **团队**.
   - **聊天**: chat selector for `项目协作群` groups and DMs, chronological
     timeline (human right, AI left with avatar/name/role, system centered), and
-    a composer with text, mention chips, image selection/paste (PNG, JPEG,
-    WebP, GIF), and pending-image previews. User messages with attachments
-    render thumbnails through `/api/organization.attachment`. `@` shows a
+    a composer with text, group-only mention chips, image selection/paste (PNG,
+    JPEG, WebP, GIF), and pending-image previews. In a DM the mention strip is
+    hidden and legacy employee messages from other roles are not rendered. User
+    messages with attachments render thumbnails through
+    `/api/organization.attachment`. `@` shows a
     clickable employee name strip; `@所有人` adds a chip. Group create/edit/delete
     and member selection are available; DM
     chats cannot be edited or deleted. AI messages offer an `打开会话` action

@@ -353,6 +353,14 @@ window.__ModuleLoader__.load({
       return chat.name || '未命名群聊';
     }
 
+    function visibleChatMessages(chat) {
+      const messages = Array.isArray(chat && chat.messages) ? chat.messages : [];
+      if (!chat || chat.kind !== 'dm') return messages;
+      return messages.filter((message) => (
+        !message || message.role !== 'employee' || message.senderId === chat.employeeId
+      ));
+    }
+
     function buildOrgTree(employees) {
       const list = (Array.isArray(employees) ? employees : []).filter((employee) => employee && employee.id);
       const byId = new Map();
@@ -2666,7 +2674,7 @@ input.dsh-org-color {
 
     function ChatRow(props) {
       const { chat, active, employee, employeesById, working, onSelect } = props;
-      const messages = Array.isArray(chat.messages) ? chat.messages : [];
+      const messages = visibleChatMessages(chat);
       const last = messages.length > 0 ? messages[messages.length - 1] : null;
       let preview = '';
       if (last) {
@@ -2803,9 +2811,11 @@ input.dsh-org-color {
         ? (chat.employeeId ? [chat.employeeId] : (Array.isArray(chat.memberIds) ? chat.memberIds : []))
         : (Array.isArray(chat.memberIds) ? chat.memberIds : []);
       const memberSet = new Set(memberIds);
-      const orderedEmployees = employees.slice().sort((first, second) => (
-        (memberSet.has(second.id) ? 1 : 0) - (memberSet.has(first.id) ? 1 : 0)
-      ));
+      const orderedEmployees = chat.kind === 'dm'
+        ? []
+        : employees.slice().sort((first, second) => (
+            (memberSet.has(second.id) ? 1 : 0) - (memberSet.has(first.id) ? 1 : 0)
+          ));
 
       const insertToken = (token) => {
         const element = textareaRef.current;
@@ -3034,7 +3044,11 @@ input.dsh-org-color {
           }, sending ? h(Spinner) : iconSend(16)),
         ),
         h('div', { className: 'dsh-org-composer-foot' },
-          h('span', { className: 'dsh-org-composer-hint' }, 'Enter 发送 · Shift+Enter 换行 · 可粘贴图片'),
+          h('span', { className: 'dsh-org-composer-hint' },
+            chat.kind === 'dm'
+              ? '私聊仅 ' + targetName + ' 参与 · Enter 发送 · Shift+Enter 换行'
+              : 'Enter 发送 · Shift+Enter 换行 · 可粘贴图片',
+          ),
           h('span', { className: 'dsh-org-composer-count' },
             (typeof draft === 'string' ? draft.length : 0) + ' / ' + LIMITS.message,
           ),
@@ -3051,7 +3065,7 @@ input.dsh-org-color {
         sessionId, images, onImagesChange,
       } = props;
       const scrollRef = useRef(null);
-      const messages = Array.isArray(chat.messages) ? chat.messages : [];
+      const messages = visibleChatMessages(chat);
       const rawMemberIds = Array.isArray(chat.memberIds) ? chat.memberIds : [];
       const members = chat.kind === 'group'
         ? rawMemberIds.map((id) => employeesById.get(id)).filter(Boolean)
