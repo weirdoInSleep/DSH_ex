@@ -379,7 +379,7 @@ independent of DSH execution permissions.
   generated with a separate lightweight LLM call (same employee model route),
   ordered per chat, and appended with `kind: "ack"`; a generated job waits for
   its acknowledgement, then runs. Queued messages are acknowledged immediately
-  while the job queue itself remains FIFO.
+  while each chat's job queue remains FIFO.
 - The router is the team's `routerEmployeeId` when that employee is eligible;
   otherwise the first eligible root, otherwise the first eligible employee.
   Groups without eligible employees cannot be dispatched into.
@@ -395,10 +395,17 @@ independent of DSH execution permissions.
   profile's default DSH route. The adapter streams the normal DSH
   `StreamChunk` protocol (tool calls included) so the employee's own DSH
   session can use tools, including `team_delegate`.
-- Jobs are held per project runtime in insertion order and run one at a time
-  (global FIFO); completed jobs are trimmed to keep at most 24. Within one
-  router job, workers run in parallel; within one employee, tasks run serially.
-  Busy targets are rejected with `409 ORG_EMPLOYEE_BUSY`.
+- Jobs are held per project runtime in insertion order. A chat runs at most one
+  job at a time and starts its queued jobs in FIFO order; jobs in different
+  chats run in parallel when their required employees are free. DM and mention
+  jobs reserve their target employees when they start, and router-mode jobs
+  reserve the router, so a busy employee keeps conflicting jobs queued.
+  Employee turns serialize per employee; busy delegation targets are rejected
+  with `409 ORG_EMPLOYEE_BUSY`. Completed jobs are trimmed to keep at most 24.
+- `job.assigned` starts with the DM, mentioned, or planned employees. When a
+  running employee delegates through `team_delegate`, the target employee is
+  added to that job's `assigned` list, so the job strip reflects working
+  subagents.
 
 ## Limits
 

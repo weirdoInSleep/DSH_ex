@@ -449,6 +449,7 @@ test('team_delegate runs a nested worker even when the caller has a custom API k
   const job = h.orchestrator.dispatch('dm-emp-frontend', '请完成登录页并确认接口字段')
   const finished = await waitJob(h, job.id)
   assert.equal(finished.status, 'done')
+  assert.deepEqual(finished.assigned, ['emp-frontend', 'emp-backend'])
   assert.ok(h.store.getEmployee('emp-backend').sessionId, 'nested backend session is created')
 
   assert.equal(h.adapters.length, 1)
@@ -871,4 +872,133 @@ test('falls back to a deterministic acknowledgement when the acknowledgement cal
   assert.equal(ack.senderId, 'emp-project-manager')
   assert.match(ack.text, /收到/)
   assert.equal(messages.at(-1).kind, 'reply')
+})
+
+test('runs jobs in different chats in parallel when their employees do not conflict', async (t) => {
+  let releaseFirst
+  let releaseSecond
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve
+  })
+  const secondGate = new Promise((resolve) => {
+    releaseSecond = resolve
+  })
+  let enteredFirst
+  let enteredSecond
+  const firstArrived = new Promise((resolve) => {
+    enteredFirst = resolve
+  })
+  const secondArrived = new Promise((resolve) => {
+    enteredSecond = resolve
+  })
+  const h = createHarness({
+    respond({ employee, text }) {
+      if (employee?.id === 'emp-product-manager' && text.includes('用户消息：并行任务一')) {
+        enteredFirst()
+        return firstGate.then(() => '并行任务一完成')
+      }
+      if (employee?.id === 'emp-frontend' && text.includes('用户消息：并行任务二')) {
+        enteredSecond()
+        return secondGate.then(() => '并行任务二完成')
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const first = h.orchestrator.dispatch('dm-emp-product-manager', '并行任务一')
+  const second = h.orchestrator.dispatch('dm-emp-frontend', '并行任务二')
+  await waitFor(() => {
+    const list = h.orchestrator.listJobs()
+    return list.find((item) => item.id === first.id)?.status === 'running'
+      && list.find((item) => item.id === second.id)?.status === 'running'
+  }, 'both non-conflicting jobs running')
+  await Promise.all([firstArrived, secondArrived])
+  assert.equal(h.live.size, 2)
+
+  releaseFirst()
+  releaseSecond()
+  assert.equal((await waitJob(h, first.id)).status, 'done')
+  assert.equal((await waitJob(h, second.id)).status, 'done')
+  assert.equal(chatMessages(h, 'dm-emp-product-manager').at(-1).text, '并行任务一完成')
+  assert.equal(chatMessages(h, 'dm-emp-frontend').at(-1).text, '并行任务二完成')
+})
+
+test('keeps a job queued while the same employee is busy in another chat', async (t) => {
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  let entered
+  const arrived = new Promise((resolve) => {
+    entered = resolve
+  })
+  const h = createHarness({
+    respond({ employee, text }) {
+      if (employee?.id === 'emp-project-manager' && text.includes('用户消息：占住项目经理')) {
+        entered()
+        return gate.then(() => '项目经理已处理占住任务')
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const busy = h.orchestrator.dispatch('dm-emp-project-manager', '占住项目经理')
+  await arrived
+  const queued = h.orchestrator.dispatch('group-main', '群里的新任务')
+  assert.equal(h.orchestrator.listJobs().find((item) => item.id === queued.id).status, 'queued')
+  await waitFor(
+    () => chatMessages(h, 'group-main').some((message) => message.kind === 'ack'),
+    'group acknowledgement while queued',
+  )
+  assert.equal(h.orchestrator.listJobs().find((item) => item.id === queued.id).status, 'queued')
+  assert.equal(h.orchestrator.isEmployeeBusy('emp-project-manager'), true)
+
+  release()
+  assert.equal((await waitJob(h, busy.id)).status, 'done')
+  assert.equal((await waitJob(h, queued.id)).status, 'done')
+})
+
+test('rejects a delegation to an employee who is busy in another job', async (t) => {
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  let entered
+  const arrived = new Promise((resolve) => {
+    entered = resolve
+  })
+  const h = createHarness({
+    respond({ agent, employee, text }) {
+      if (employee?.id === 'emp-backend' && text.includes('用户消息：占住后端')) {
+        entered()
+        return gate.then(() => '后端任务完成')
+      }
+      if (employee?.id === 'emp-project-manager' && text.includes('用户消息：请委派后端')) {
+        const tool = agent._tools.get('team_delegate')
+        return tool.execute(
+          { employeeId: 'emp-backend', title: '并行委派', task: '请同时处理。' },
+          { agent },
+        ).then((value) => JSON.stringify(value))
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const backendJob = h.orchestrator.dispatch('dm-emp-backend', '占住后端')
+  await arrived
+  const pmJob = h.orchestrator.dispatch('dm-emp-project-manager', '请委派后端')
+  const pmFinished = await waitJob(h, pmJob.id)
+  assert.equal(pmFinished.status, 'done')
+  const reply = chatMessages(h, 'dm-emp-project-manager')
+    .find((message) => message.kind === 'reply')
+  assert.ok(reply)
+  const result = JSON.parse(reply.text)
+  assert.equal(result.ok, false)
+  assert.match(result.error, /正在处理其他工单/)
+
+  release()
+  assert.equal((await waitJob(h, backendJob.id)).status, 'done')
 })

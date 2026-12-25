@@ -132,10 +132,11 @@ export function createOrganizationOrchestrator({
   const queuedPlans = new Map()
   /** @type {Map<string, number>} */
   const activeCounts = new Map()
+  /** @type {Map<string, number>} Employees claimed by running jobs before their first turn starts. */
+  const employeeReservations = new Map()
   /** @type {any[]} */
   const jobs = []
   let adapterHandle
-  let pumping = false
   let disposed = false
   let jobSequence = 0
   const timeoutMs = Number.isFinite(taskTimeoutMs) && taskTimeoutMs > 0 ? taskTimeoutMs : 0
@@ -301,7 +302,7 @@ export function createOrganizationOrchestrator({
     if (runtime.totalDelegations >= MAX_JOB_DELEGATIONS) {
       throw new OrgError('本次协作的委派总额已达上限，请基于已有结果继续。', 429, 'ORG_JOB_LIMIT')
     }
-    if (runtime.active.has(target.id)) {
+    if (runtime.active.has(target.id) || isEmployeeBusy(target.id)) {
       throw new OrgError(`${target.name} 正在处理其他工单，请稍后再委派或自行完成。`, 409, 'ORG_EMPLOYEE_BUSY')
     }
 
@@ -311,6 +312,8 @@ export function createOrganizationOrchestrator({
 
     runtime.delegations.set(caller.id, used + 1)
     runtime.totalDelegations += 1
+    const job = jobs.find((candidate) => candidate.id === context.jobId)
+    if (job && !job.assigned.includes(target.id)) job.assigned.push(target.id)
 
     const childMeta = {
       runtime,
@@ -1144,34 +1147,87 @@ export function createOrganizationOrchestrator({
     }
   }
 
-  async function pumpQueue() {
-    if (pumping) return
-    pumping = true
+  function targetEmployeeIdsFor(chat, plan) {
+    if (!chat) return []
+    if (plan.mode === 'dm') return chat.employeeId ? [chat.employeeId] : []
+    if (plan.mode === 'mentions') {
+      return Array.isArray(plan.employeeIds) ? [...plan.employeeIds] : []
+    }
+    const router = pickGroupRouter(chat)
+    return router ? [router.id] : []
+  }
+
+  function reserveEmployees(employeeIds) {
+    for (const employeeId of employeeIds) {
+      employeeReservations.set(employeeId, (employeeReservations.get(employeeId) || 0) + 1)
+    }
+  }
+
+  function releaseEmployees(employeeIds) {
+    for (const employeeId of employeeIds) {
+      const remaining = (employeeReservations.get(employeeId) || 1) - 1
+      if (remaining > 0) employeeReservations.set(employeeId, remaining)
+      else employeeReservations.delete(employeeId)
+    }
+  }
+
+  function canStartJob(job, plan) {
+    if (jobs.some((other) => other.status === 'running' && other.chatId === job.chatId)) {
+      return false
+    }
+    const chat = store.getChat(job.chatId)
+    if (!chat) return true
+    return targetEmployeeIdsFor(chat, plan).every((employeeId) => !isEmployeeBusy(employeeId))
+  }
+
+  async function runJob(job, plan) {
+    const chat = store.getChat(job.chatId)
+    const reservations = chat ? targetEmployeeIdsFor(chat, plan) : []
+    reserveEmployees(reservations)
     try {
-      while (!disposed) {
-        const job = jobs.find((candidate) => candidate.status === 'queued')
-        if (!job) break
-        const plan = queuedPlans.get(job.id)
-        queuedPlans.delete(job.id)
-        job.status = 'running'
-        try {
-          if (!plan) throw new OrgError('任务调度信息丢失。', 500, 'ORG_PLAN_MISSING')
-          await plan.ack
-          await executeJob(job, plan)
-          job.status = 'done'
-        } catch (error) {
-          const message = truncate(errorMessage(error), MAX_ERROR_CHARS)
-          job.status = 'failed'
-          job.error = message
-          postSystemNotice(job.chatId, `任务失败：${message}`, job.id, 'error')
-          log('warn', `任务 ${job.id} 失败：${message}`)
-        } finally {
-          job.completedAt = Date.now()
-          trimJobs()
-        }
-      }
+      await plan.ack
+      await executeJob(job, plan)
+      job.status = 'done'
+    } catch (error) {
+      const message = truncate(errorMessage(error), MAX_ERROR_CHARS)
+      job.status = 'failed'
+      job.error = message
+      postSystemNotice(job.chatId, `任务失败：${message}`, job.id, 'error')
+      log('warn', `任务 ${job.id} 失败：${message}`)
     } finally {
-      pumping = false
+      releaseEmployees(reservations)
+      job.completedAt = Date.now()
+      trimJobs()
+      pumpQueue()
+    }
+  }
+
+  /**
+   * Start every queued job that does not conflict with a running job. Jobs in
+   * one chat stay in FIFO order; different chats run in parallel unless their
+   * target employees are busy. Router jobs initially reserve the router only,
+   * because their worker set is not known until planning.
+   */
+  function pumpQueue() {
+    if (disposed) return
+    const waitingChats = new Set()
+    for (const job of jobs) {
+      if (job.status !== 'queued') continue
+      if (waitingChats.has(job.chatId)) continue
+      const plan = queuedPlans.get(job.id)
+      if (!plan) {
+        queuedPlans.delete(job.id)
+        job.status = 'failed'
+        job.error = '任务调度信息丢失。'
+        job.completedAt = Date.now()
+        postSystemNotice(job.chatId, '任务失败：任务调度信息丢失。', job.id, 'error')
+        continue
+      }
+      waitingChats.add(job.chatId)
+      if (!canStartJob(job, plan)) continue
+      queuedPlans.delete(job.id)
+      job.status = 'running'
+      void runJob(job, plan)
     }
   }
 
@@ -1278,6 +1334,7 @@ export function createOrganizationOrchestrator({
   }
 
   function isEmployeeBusy(employeeId) {
+    if ((employeeReservations.get(employeeId) || 0) > 0) return true
     if ((activeCounts.get(employeeId) || 0) > 0) return true
     const employee = store.getEmployee(employeeId)
     if (!employee?.sessionId) return false
