@@ -87,6 +87,7 @@ export const LIMITS = Object.freeze({
  * @property {string} permissionPreset - empty means inherit the project default
  * @property {string} agentPreset - DSH agent preset id (tools, skills, compaction)
  * @property {{ chatVisibility: 'all'|'groups'|'own' }} orgPermissions
+ * @property {Array<Record<string, any>>} mcpServers - per-employee MCP server configs
  * @property {string|null} sessionId
  * @property {number} createdAt
  * @property {number} updatedAt
@@ -185,6 +186,7 @@ export function createDefaultState(now = Date.now()) {
     ...seed,
     agentPreset: DEFAULT_AGENT_PRESET,
     orgPermissions: defaultOrgPermissions(),
+    mcpServers: [],
     provider: DEFAULT_MODEL.provider,
     model: DEFAULT_MODEL.model,
     reasoningEffort: DEFAULT_MODEL.reasoningEffort,

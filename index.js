@@ -11,6 +11,7 @@
 import path from 'node:path'
 
 import { API, LIMITS, OrgError } from './src/contracts.js'
+import { mcpServersFingerprint, normalizeMcpServers } from './src/mcp-config.js'
 import { createOrganizationOrchestrator } from './src/orchestrator.js'
 import { createProjectManager } from './src/projects.js'
 
@@ -68,7 +69,7 @@ function hasOwn(value, key) {
  * @param {ReturnType<typeof createProjectManager>} [options.manager]
  * @param {{ info?: Function, warn?: Function, error?: Function }} [options.logger]
  */
-export function createOrganizationHost({ ctx, manager, logger = console } = {}) {
+export function createOrganizationHost({ ctx, manager, logger = console, mcpRuntime = null } = {}) {
   const initialWorkspace = (() => {
     try {
       const list = ctx.workspaceRegistry?.list?.()
@@ -319,6 +320,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
       workspacePath: workspaceDirectory(workspace),
       getProject: () => projects.getProject(workspace.id),
       logger,
+      mcpRuntime,
     })
     const runtime = { store, orchestrator }
     runtimes.set(workspace.id, runtime)
@@ -482,14 +484,39 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
           throw new OrgError('该员工正在执行任务，请等待任务结束后再切换 Agent 预设。', 409, 'ORG_EMPLOYEE_BUSY')
         }
       }
+      if (hasOwn(body.employee, 'mcpServers')) {
+        const mcpServers = normalizeMcpServers(body.employee.mcpServers)
+        await runtime.orchestrator.validateMcpServers(mcpServers)
+        body.employee = { ...body.employee, mcpServers }
+        if (previous
+          && mcpServersFingerprint(previous.mcpServers) !== mcpServersFingerprint(mcpServers)
+          && (runtime.orchestrator.isEmployeeBusy(previous.id)
+            || runtime.orchestrator.employeeInActiveJob(previous.id))) {
+          throw new OrgError('该员工正在执行任务，请等待任务结束后再修改 MCP 配置。', 409, 'ORG_EMPLOYEE_BUSY')
+        }
+      }
       const saved = runtime.store.saveEmployee(body.employee)
-      if (previous && previous.agentPreset !== saved.agentPreset) {
+      const presetChanged = Boolean(previous && previous.agentPreset !== saved.agentPreset)
+      const mcpChanged = Boolean(
+        previous && mcpServersFingerprint(previous.mcpServers) !== mcpServersFingerprint(saved.mcpServers),
+      )
+      if (presetChanged) {
         try {
           await runtime.orchestrator.resetEmployeeSession(saved.id)
         } catch (error) {
-          if (previous.agentPreset) {
-            runtime.store.saveEmployee({ id: saved.id, agentPreset: previous.agentPreset })
-          }
+          runtime.store.saveEmployee({
+            id: saved.id,
+            ...(previous.agentPreset ? { agentPreset: previous.agentPreset } : {}),
+            mcpServers: previous.mcpServers ?? [],
+          })
+          runtime.orchestrator.employeeSaved(saved.id)
+          throw error
+        }
+      } else if (mcpChanged) {
+        try {
+          await runtime.orchestrator.reloadEmployeeSession(saved.id)
+        } catch (error) {
+          runtime.store.saveEmployee({ id: saved.id, mcpServers: previous.mcpServers ?? [] })
           runtime.orchestrator.employeeSaved(saved.id)
           throw error
         }

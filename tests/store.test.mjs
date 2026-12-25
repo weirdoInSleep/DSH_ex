@@ -51,6 +51,24 @@ function expectOrgError(fn, status = 400) {
   return caught
 }
 
+const stdioMcp = {
+  serverName: 'fs',
+  transport: 'stdio',
+  command: 'npx',
+  args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp/root'],
+  env: { ROOT: '/tmp/root' },
+  cwd: '/tmp/work',
+  toolLoading: 'eager',
+}
+
+const httpMcp = {
+  serverName: 'api',
+  transport: 'streamable-http',
+  url: 'https://mcp.example.test/mcp',
+  headers: { Authorization: 'Bearer token' },
+  startupTimeoutMs: 15_000,
+}
+
 test('resolveDataFile honors DSH_PROFILE_DIR, DSH_HOME + DSH_PROFILE, and the home fallback', () => {
   const saved = {
     DSH_PROFILE_DIR: process.env.DSH_PROFILE_DIR,
@@ -115,6 +133,7 @@ test('seeds six employees, default hierarchy/router and chats, and persists imme
   for (const employee of state.employees) {
     assert.equal(employee.agentPreset, DEFAULT_AGENT_PRESET)
     assert.deepEqual(employee.orgPermissions, { chatVisibility: 'all' })
+    assert.deepEqual(employee.mcpServers, [])
     assert.equal('subagentDepth' in employee, false)
     assert.equal('subagentCount' in employee, false)
   }
@@ -179,6 +198,7 @@ test('creates an employee with defaults, a DM chat, and never exposes the raw ap
   assert.equal(created.baseUrl, DEFAULT_BASE_URL)
   assert.equal(created.agentPreset, DEFAULT_AGENT_PRESET)
   assert.deepEqual(created.orgPermissions, { chatVisibility: 'all' })
+  assert.deepEqual(created.mcpServers, [])
   assert.equal('subagentDepth' in created, false)
   assert.equal('subagentCount' in created, false)
   assert.equal(created.sessionId, null)
@@ -278,6 +298,65 @@ test('updating preserves omitted fields, sessionId, createdAt and apiKey unless 
   assert.equal(store.getRawState().employees.length, 8)
 })
 
+test('stores, preserves, normalizes and clears employee MCP server configs', () => {
+  const { store, filePath } = setup()
+  const created = store.saveEmployee({
+    name: 'MCP 员工',
+    mcpServers: [stdioMcp, httpMcp],
+  })
+  assert.deepEqual(created.mcpServers, [stdioMcp, httpMcp])
+
+  // Omitted on update: the stored configuration is kept.
+  const renamed = store.saveEmployee({ id: created.id, name: '改名' })
+  assert.deepEqual(renamed.mcpServers, [stdioMcp, httpMcp])
+
+  // Minimal configs are normalized with defaults and persisted.
+  const normalized = store.saveEmployee({
+    id: created.id,
+    mcpServers: [{ serverName: 'minimal', transport: 'stdio', command: ' run ' }],
+  })
+  assert.deepEqual(normalized.mcpServers, [
+    { serverName: 'minimal', transport: 'stdio', command: 'run', args: [], env: {} },
+  ])
+  const onDisk = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+  assert.deepEqual(
+    onDisk.employees.find((employee) => employee.id === created.id).mcpServers,
+    normalized.mcpServers,
+  )
+
+  // Invalid updates fail with ORG_BAD_MCP without touching the stored value.
+  const before = JSON.stringify(store.snapshot())
+  for (const mcpServers of [
+    'not-an-array',
+    {},
+    [{ serverName: 'bad name', transport: 'stdio', command: 'x' }],
+    [{ serverName: 'srv', transport: 'sse', url: 'https://mcp.example.test/mcp' }],
+    Array.from({ length: 9 }, (_, index) => ({
+      serverName: `srv-${index}`,
+      transport: 'stdio',
+      command: 'x',
+    })),
+  ]) {
+    const error = expectOrgError(
+      () => store.saveEmployee({ id: created.id, mcpServers }),
+      400,
+    )
+    assert.equal(error.code, 'ORG_BAD_MCP')
+  }
+  assert.equal(JSON.stringify(store.snapshot()), before)
+
+  // An explicit empty list (or null) clears the configuration.
+  assert.deepEqual(store.saveEmployee({ id: created.id, mcpServers: [] }).mcpServers, [])
+  assert.deepEqual(store.saveEmployee({ id: created.id, mcpServers: [httpMcp] }).mcpServers, [httpMcp])
+  assert.deepEqual(store.saveEmployee({ id: created.id, mcpServers: null }).mcpServers, [])
+
+  // Reloading keeps the normalized configuration and defaults other employees to [].
+  store.saveEmployee({ id: created.id, mcpServers: [stdioMcp] })
+  const reloaded = createOrganizationStore({ filePath, now: () => 1, idFactory: makeIds(70) })
+  assert.deepEqual(reloaded.getEmployee(created.id).mcpServers, [stdioMcp])
+  assert.deepEqual(reloaded.getEmployee('emp-frontend').mcpServers, [])
+})
+
 test('validates agent presets, organization permissions, model fields, names, base URL and reportsTo without partial mutation', () => {
   const { store, filePath } = setup()
   const before = JSON.stringify(store.snapshot())
@@ -321,6 +400,22 @@ test('validates agent presets, organization permissions, model fields, names, ba
   expectOrgError(() => store.saveEmployee({ name: 'x', reportsTo: 'emp-nope' }), 400)
   expectOrgError(() => store.saveEmployee({ name: 'x', reportsTo: 7 }), 400)
   expectOrgError(() => store.saveEmployee(null), 400)
+
+  // MCP configs go through normalizeMcpServers and surface ORG_BAD_MCP.
+  for (const mcpServers of [
+    'not-an-array',
+    {},
+    [{ serverName: 'bad name', transport: 'stdio', command: 'x' }],
+    [{ serverName: 'srv', transport: 'sse', url: 'https://mcp.example.test/mcp' }],
+    Array.from({ length: 9 }, (_, index) => ({
+      serverName: `srv-${index}`,
+      transport: 'stdio',
+      command: 'x',
+    })),
+  ]) {
+    const error = expectOrgError(() => store.saveEmployee({ name: 'x', mcpServers }), 400)
+    assert.equal(error.code, 'ORG_BAD_MCP')
+  }
 
   assert.equal(JSON.stringify(store.snapshot()), before)
   assert.equal(fs.readFileSync(filePath, 'utf8'), fileBefore)
@@ -370,10 +465,17 @@ test('validates agent presets, organization permissions, model fields, names, ba
   assert.equal(JSON.stringify(store.snapshot()), snapshotAfterCreate)
 })
 
-test('migrates legacy records to agentPreset and chatVisibility-only permissions on load', () => {
+test('migrates legacy records to agentPreset, chatVisibility-only permissions and MCP defaults on load', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-org-store-legacy-'))
   const filePath = path.join(dir, 'organization', 'data.json')
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  const legacyMcp = {
+    serverName: 'legacy',
+    transport: 'stdio',
+    command: 'run',
+    args: [],
+    env: {},
+  }
   const legacyState = {
     version: 1,
     team: {
@@ -388,6 +490,7 @@ test('migrates legacy records to agentPreset and chatVisibility-only permissions
         id: 'emp-project-manager',
         name: '项目经理',
         sessionId: 'legacy-session',
+        // mcpServers intentionally absent: it must migrate to [].
         orgPermissions: { delegation: 'subtree', delegateTo: [], chatVisibility: 'groups' },
         subagentDepth: 2,
         subagentCount: 6,
@@ -396,6 +499,7 @@ test('migrates legacy records to agentPreset and chatVisibility-only permissions
         id: 'emp-frontend',
         name: '前端开发',
         sessionId: null,
+        mcpServers: 'not-an-array',
         orgPermissions: {
           delegation: 'custom',
           delegateTo: ['emp-backend'],
@@ -409,6 +513,7 @@ test('migrates legacy records to agentPreset and chatVisibility-only permissions
         name: '自定义预设',
         sessionId: 'legacy-session-2',
         agentPreset: '  custom-preset  ',
+        mcpServers: [{ serverName: '  legacy  ', transport: 'stdio', command: '  run  ' }],
         orgPermissions: {},
         subagentDepth: 1,
         subagentCount: 2,
@@ -417,9 +522,16 @@ test('migrates legacy records to agentPreset and chatVisibility-only permissions
         id: 'emp-blank-session',
         name: '空白会话',
         sessionId: '   ',
+        mcpServers: [{ serverName: 'bad name', transport: 'stdio', command: 'x' }],
         orgPermissions: { delegation: 'reports', chatVisibility: 'everyone' },
         subagentDepth: 2,
         subagentCount: 4,
+      },
+      {
+        id: 'emp-null-mcp',
+        name: '空 MCP',
+        sessionId: null,
+        mcpServers: null,
       },
     ],
     chats: [
@@ -446,6 +558,7 @@ test('migrates legacy records to agentPreset and chatVisibility-only permissions
   assert.equal(projectManager.agentPreset, LEGACY_EMPLOYEE_AGENT_PRESET)
   assert.equal(projectManager.permissionPreset, '')
   assert.deepEqual(projectManager.orgPermissions, { chatVisibility: 'groups' })
+  assert.deepEqual(projectManager.mcpServers, [])
   assert.equal('delegation' in projectManager.orgPermissions, false)
   assert.equal('delegateTo' in projectManager.orgPermissions, false)
   assert.equal('subagentDepth' in projectManager, false)
@@ -456,6 +569,7 @@ test('migrates legacy records to agentPreset and chatVisibility-only permissions
   assert.equal(frontend.agentPreset, DEFAULT_AGENT_PRESET)
   assert.equal(frontend.permissionPreset, '')
   assert.deepEqual(frontend.orgPermissions, { chatVisibility: 'own' })
+  assert.deepEqual(frontend.mcpServers, [])
   assert.equal('delegation' in frontend.orgPermissions, false)
   assert.equal('delegateTo' in frontend.orgPermissions, false)
   assert.equal('subagentDepth' in frontend, false)
@@ -465,11 +579,18 @@ test('migrates legacy records to agentPreset and chatVisibility-only permissions
   const custom = byId.get('emp-custom')
   assert.equal(custom.agentPreset, 'custom-preset')
   assert.deepEqual(custom.orgPermissions, { chatVisibility: 'all' })
+  assert.deepEqual(custom.mcpServers, [legacyMcp])
 
   // Whitespace-only session ids count as no session; invalid visibility falls back to all.
   const blankSession = byId.get('emp-blank-session')
   assert.equal(blankSession.agentPreset, DEFAULT_AGENT_PRESET)
   assert.deepEqual(blankSession.orgPermissions, { chatVisibility: 'all' })
+  assert.deepEqual(blankSession.mcpServers, [])
+
+  // A null MCP list and missing preset both fall back to their defaults.
+  const nullMcp = byId.get('emp-null-mcp')
+  assert.equal(nullMcp.agentPreset, DEFAULT_AGENT_PRESET)
+  assert.deepEqual(nullMcp.mcpServers, [])
 
   // The migrated shape is written back on the next state change.
   store.saveEmployee({ name: '新员工' })
@@ -478,9 +599,12 @@ test('migrates legacy records to agentPreset and chatVisibility-only permissions
   )
   assert.equal(onDisk.get('emp-project-manager').agentPreset, LEGACY_EMPLOYEE_AGENT_PRESET)
   assert.deepEqual(onDisk.get('emp-project-manager').orgPermissions, { chatVisibility: 'groups' })
+  assert.deepEqual(onDisk.get('emp-project-manager').mcpServers, [])
   assert.equal('subagentDepth' in onDisk.get('emp-project-manager'), false)
   assert.equal('subagentCount' in onDisk.get('emp-project-manager'), false)
   assert.equal('delegation' in onDisk.get('emp-frontend').orgPermissions, false)
+  assert.deepEqual(onDisk.get('emp-frontend').mcpServers, [])
+  assert.deepEqual(onDisk.get('emp-custom').mcpServers, [legacyMcp])
 })
 
 test('rejects self-reporting and reporting cycles', () => {

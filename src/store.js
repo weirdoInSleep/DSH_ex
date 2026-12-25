@@ -24,6 +24,7 @@ import {
   createDefaultState,
   defaultOrgPermissions,
 } from './contracts.js'
+import { normalizeMcpServers } from './mcp-config.js'
 
 const DEFAULT_AVATAR = '🙂'
 const DEFAULT_COLORS = Object.freeze([
@@ -151,6 +152,17 @@ function normalizeLoadedState(value) {
     }
     delete employee.subagentDepth
     delete employee.subagentCount
+    if (employee.mcpServers === undefined || employee.mcpServers === null) {
+      employee.mcpServers = []
+    } else {
+      try {
+        employee.mcpServers = normalizeMcpServers(employee.mcpServers)
+      } catch {
+        // Keep a hand-edited/corrupt file loadable; saving the employee will
+        // validate the configuration again.
+        employee.mcpServers = []
+      }
+    }
   }
   return value
 }
@@ -393,6 +405,7 @@ export function createOrganizationStore({
         permissionPreset: '',
         agentPreset: DEFAULT_AGENT_PRESET,
         orgPermissions: defaultOrgPermissions(),
+        mcpServers: [],
         sessionId: null,
         createdAt: ts,
         updatedAt: ts,
@@ -536,6 +549,10 @@ export function createOrganizationStore({
         throw new OrgError('Agent 预设 ID 只能包含小写字母、数字和连字符', 400, 'ORG_BAD_AGENT_PRESET')
       }
       employee.agentPreset = value
+    }
+
+    if (provided('mcpServers')) {
+      employee.mcpServers = normalizeMcpServers(input.mcpServers)
     }
 
     if (provided('orgPermissions')) {

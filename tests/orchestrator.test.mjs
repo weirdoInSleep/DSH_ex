@@ -6,7 +6,7 @@ import path from 'node:path'
 
 import { createOrganizationStore } from '../src/store.js'
 import { createOrganizationOrchestrator } from '../src/orchestrator.js'
-import { customProviderId } from '../src/contracts.js'
+import { OrgError, customProviderId } from '../src/contracts.js'
 
 function baseRespond({ text, employee }) {
   const name = employee?.name || '员工'
@@ -32,6 +32,7 @@ function createHarness({
   taskTimeoutMs = 0,
   defaultPermissionPreset = null,
   agentPresets = null,
+  mcpRuntime = null,
 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-org-orch-'))
   const store = createOrganizationStore({ filePath: path.join(dir, 'data.json') })
@@ -50,6 +51,12 @@ function createHarness({
   const titles = []
   const attached = []
   const appliedPresets = []
+  const logs = []
+  const logger = {
+    info(...args) { logs.push({ level: 'info', args }) },
+    warn(...args) { logs.push({ level: 'warn', args }) },
+    error(...args) { logs.push({ level: 'error', args }) },
+  }
 
   const workspace = {
     path: 'F:/weixin_app',
@@ -231,8 +238,9 @@ function createHarness({
     projectId: 'ws-test',
     workspacePath: workspace.path,
     getProject: () => ({ defaultPermissionPreset }),
-    logger: { warn() {}, info() {}, error() {} },
+    logger,
     taskTimeoutMs,
+    mcpRuntime,
   })
   return {
     dir,
@@ -250,6 +258,61 @@ function createHarness({
     titles,
     attached,
     appliedPresets,
+    logs,
+  }
+}
+
+function createMcpRuntime({ validate, mount, warnings = [] } = {}) {
+  const calls = { validate: [], mount: [], disposed: [] }
+  const runtime = {
+    calls,
+    validateImpl: validate,
+    mountImpl: mount,
+    warnings: structuredClone(warnings),
+    async validate(configs) {
+      calls.validate.push(structuredClone(configs))
+      if (runtime.validateImpl) await runtime.validateImpl(configs)
+    },
+    async mount(args) {
+      const record = {
+        ctx: args.ctx,
+        agent: args.agent,
+        servers: structuredClone(args.servers),
+        disposeCount: 0,
+      }
+      calls.mount.push(record)
+      if (runtime.mountImpl) return runtime.mountImpl(record)
+      return {
+        warnings: structuredClone(runtime.warnings),
+        async dispose() {
+          record.disposeCount += 1
+          calls.disposed.push(record)
+        },
+      }
+    },
+  }
+  return runtime
+}
+
+function mcpStdio(serverName = 'fs') {
+  return {
+    serverName,
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp/root'],
+    env: { ROOT: '/tmp/root' },
+    cwd: '/tmp/work',
+    toolLoading: 'eager',
+  }
+}
+
+function mcpHttp(serverName = 'api') {
+  return {
+    serverName,
+    transport: 'streamable-http',
+    url: 'https://mcp.example.test/mcp',
+    headers: { Authorization: 'Bearer token' },
+    startupTimeoutMs: 15_000,
   }
 }
 
@@ -1209,4 +1272,468 @@ test('passes image attachments to router planning and worker prompts', async (t)
   const synthesis = agentContents[3]
   assert.equal(synthesis[0].type, 'text')
   assert.match(synthesis[0].text, /团队成员结果：/)
+})
+
+test('mounts employee MCP servers on new sessions and skips the runtime without configs', async (t) => {
+  const runtime = createMcpRuntime()
+  const h = createHarness({
+    employees: {
+      'emp-frontend': { mcpServers: [mcpStdio('fs'), mcpHttp('api')] },
+    },
+    mcpRuntime: runtime,
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-frontend', '测试 MCP 挂载')
+  assert.equal((await waitJob(h, job.id)).status, 'done')
+  const sessionId = h.store.getEmployee('emp-frontend').sessionId
+  assert.ok(sessionId)
+
+  assert.equal(runtime.calls.mount.length, 1)
+  assert.equal(runtime.calls.mount[0].ctx, h.ctx)
+  assert.equal(runtime.calls.mount[0].agent, h.live.get(sessionId).agent)
+  assert.deepEqual(runtime.calls.mount[0].servers, [mcpStdio('fs'), mcpHttp('api')])
+  assert.equal(runtime.calls.validate.length, 0, 'dispatch does not run save-time validation')
+  assert.equal(runtime.calls.disposed.length, 0)
+
+  // Reusing the live agent does not mount the same servers twice.
+  const repeat = h.orchestrator.dispatch('dm-emp-frontend', '再次使用会话')
+  assert.equal((await waitJob(h, repeat.id)).status, 'done')
+  assert.equal(runtime.calls.mount.length, 1)
+
+  // An employee without MCP config never touches the runtime.
+  const plain = h.orchestrator.dispatch('dm-emp-product-manager', '无 MCP 员工')
+  assert.equal((await waitJob(h, plain.id)).status, 'done')
+  assert.equal(runtime.calls.mount.length, 1)
+  assert.equal(runtime.calls.validate.length, 0)
+})
+
+test('mounts MCP servers when resuming an existing employee session', async (t) => {
+  const runtime = createMcpRuntime()
+  const h = createHarness({
+    employees: { 'emp-frontend': { mcpServers: [mcpStdio('fs')] } },
+    mcpRuntime: runtime,
+  })
+  t.after(cleanup(h))
+  h.store.setSessionId('emp-frontend', 'session-existing')
+
+  const job = h.orchestrator.dispatch('dm-emp-frontend', '恢复会话并挂载')
+  assert.equal((await waitJob(h, job.id)).status, 'done')
+  assert.deepEqual(h.resumed, ['session-existing'])
+  assert.equal(h.created.length, 0)
+  assert.equal(runtime.calls.mount.length, 1)
+  assert.equal(runtime.calls.mount[0].agent, h.live.get('session-existing').agent)
+  assert.deepEqual(runtime.calls.mount[0].servers, [mcpStdio('fs')])
+  assert.equal(h.store.getEmployee('emp-frontend').sessionId, 'session-existing')
+})
+
+test('mounts MCP once while the employee agent creation is in flight', async (t) => {
+  let releaseCreate
+  const createGate = new Promise((resolve) => {
+    releaseCreate = resolve
+  })
+  const runtime = createMcpRuntime()
+  const h = createHarness({
+    employees: { 'emp-frontend': { mcpServers: [mcpStdio('fs')] } },
+    mcpRuntime: runtime,
+  })
+  t.after(cleanup(h))
+  const originalCreate = h.ctx.agents.create
+  h.ctx.agents.create = async (options) => {
+    await createGate
+    return originalCreate(options)
+  }
+
+  const first = h.orchestrator.openEmployee('emp-frontend')
+  const second = h.orchestrator.openEmployee('emp-frontend')
+  releaseCreate()
+  const [a, b] = await Promise.all([first, second])
+  assert.equal(a.sessionId, b.sessionId)
+  assert.equal(h.created.length, 1)
+  assert.equal(h.live.size, 1)
+  assert.equal(runtime.calls.mount.length, 1)
+  assert.equal(runtime.calls.mount[0].agent, h.live.get(a.sessionId).agent)
+  assert.deepEqual(runtime.calls.mount[0].servers, [mcpStdio('fs')])
+})
+
+test('a failing MCP mount does not reject concurrent ensure callers', async (t) => {
+  let rejectMount
+  const mountGate = new Promise((_, reject) => {
+    rejectMount = () => reject(new Error('mount boom'))
+  })
+  let mountEntered
+  const entered = new Promise((resolve) => {
+    mountEntered = resolve
+  })
+  const runtime = createMcpRuntime({
+    mount: () => {
+      mountEntered()
+      return mountGate
+    },
+  })
+  const h = createHarness({
+    employees: { 'emp-frontend': { mcpServers: [mcpStdio('fs')] } },
+    mcpRuntime: runtime,
+  })
+  t.after(cleanup(h))
+
+  const first = h.orchestrator.openEmployee('emp-frontend')
+  await entered
+  // The session exists and the first MCP mount is still in flight.
+  const second = h.orchestrator.openEmployee('emp-frontend')
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(h.live.size, 1)
+
+  rejectMount()
+  const [a, b] = await Promise.all([first, second])
+  assert.ok(a.sessionId)
+  assert.equal(a.sessionId, b.sessionId)
+  assert.equal(runtime.calls.mount.length, 1)
+  assert.equal(h.live.has(a.sessionId), true)
+  const warning = h.logs.find((entry) => entry.level === 'warn'
+    && entry.args.join(' ').includes('初始化员工 前端开发 的 MCP 失败'))
+  assert.ok(warning, `expected a mount failure warning, got ${JSON.stringify(h.logs)}`)
+  assert.match(warning.args.join(' '), /mount boom/)
+})
+
+test('a MCP mount failure is logged without blocking the employee turn', async (t) => {
+  const runtime = createMcpRuntime({
+    mount: () => {
+      throw new Error('mcp mount boom')
+    },
+  })
+  const h = createHarness({
+    employees: { 'emp-frontend': { mcpServers: [mcpStdio('fs')] } },
+    mcpRuntime: runtime,
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-frontend', '挂载失败也要回复')
+  const finished = await waitJob(h, job.id)
+  assert.equal(finished.status, 'done')
+  const sessionId = h.store.getEmployee('emp-frontend').sessionId
+  assert.ok(sessionId)
+  assert.equal(h.live.has(sessionId), true)
+  assert.match(chatMessages(h, 'dm-emp-frontend').at(-1).text, /前端开发 已处理/)
+  assert.equal(runtime.calls.mount.length, 1)
+  assert.equal(runtime.calls.disposed.length, 0)
+  const warning = h.logs.find((entry) => entry.level === 'warn'
+    && entry.args.join(' ').includes('初始化员工 前端开发 的 MCP 失败'))
+  assert.ok(warning, `expected a mount failure warning, got ${JSON.stringify(h.logs)}`)
+  assert.match(warning.args.join(' '), /mcp mount boom/)
+})
+
+test('logs per-server MCP warnings returned by the runtime', async (t) => {
+  const runtime = createMcpRuntime({
+    warnings: [{ serverName: 'fs', error: 'connection refused' }],
+  })
+  const h = createHarness({
+    employees: { 'emp-frontend': { mcpServers: [mcpStdio('fs')] } },
+    mcpRuntime: runtime,
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-frontend', '测试 MCP 告警')
+  assert.equal((await waitJob(h, job.id)).status, 'done')
+  assert.equal(runtime.calls.mount.length, 1)
+  const warning = h.logs.find((entry) => entry.level === 'warn'
+    && entry.args.join(' ').includes('MCP 服务器「fs」初始化失败'))
+  assert.ok(warning, `expected a per-server warning, got ${JSON.stringify(h.logs)}`)
+  assert.match(warning.args.join(' '), /前端开发/)
+  assert.match(warning.args.join(' '), /connection refused/)
+})
+
+test('validateMcpServers skips empty lists and wraps runtime validation errors', async (t) => {
+  const runtime = createMcpRuntime()
+  const h = createHarness({ mcpRuntime: runtime })
+  t.after(cleanup(h))
+
+  await h.orchestrator.validateMcpServers([])
+  await h.orchestrator.validateMcpServers(undefined)
+  assert.equal(runtime.calls.validate.length, 0, 'empty lists never reach runtime.validate')
+
+  const configs = [mcpStdio('fs')]
+  await h.orchestrator.validateMcpServers(configs)
+  assert.deepEqual(runtime.calls.validate, [configs])
+
+  runtime.validateImpl = () => {
+    throw new Error('bad schema')
+  }
+  await assert.rejects(
+    h.orchestrator.validateMcpServers(configs),
+    (error) => error.status === 400
+      && error.code === 'ORG_BAD_MCP'
+      && /MCP 配置无效：bad schema/.test(error.message),
+  )
+  assert.equal(runtime.calls.validate.length, 2)
+
+  // An OrgError raised by the runtime (for example MCP unavailable) passes through.
+  runtime.validateImpl = () => {
+    throw new OrgError('MCP 不可用', 503, 'ORG_MCP_UNAVAILABLE')
+  }
+  await assert.rejects(
+    h.orchestrator.validateMcpServers(configs),
+    (error) => error.status === 503 && error.code === 'ORG_MCP_UNAVAILABLE',
+  )
+})
+
+test('reloadEmployeeSession keeps the session id, releases MCP and re-mounts new servers on resume', async (t) => {
+  const runtime = createMcpRuntime()
+  const h = createHarness({
+    employees: { 'emp-frontend': { mcpServers: [mcpStdio('fs')] } },
+    mcpRuntime: runtime,
+  })
+  t.after(cleanup(h))
+
+  const first = h.orchestrator.dispatch('dm-emp-frontend', '第一次 MCP 会话')
+  assert.equal((await waitJob(h, first.id)).status, 'done')
+  const sessionId = h.store.getEmployee('emp-frontend').sessionId
+  assert.ok(sessionId)
+  const firstAgent = h.live.get(sessionId).agent
+  assert.equal(runtime.calls.mount.length, 1)
+  assert.equal(runtime.calls.mount[0].agent, firstAgent)
+
+  h.store.saveEmployee({ id: 'emp-frontend', mcpServers: [mcpHttp('api')] })
+  await h.orchestrator.reloadEmployeeSession('emp-frontend')
+  assert.equal(h.store.getEmployee('emp-frontend').sessionId, sessionId, 'reload keeps the DSH session id')
+  assert.equal(h.live.has(sessionId), false)
+  assert.deepEqual(h.disposedSessions, [sessionId])
+  assert.equal(runtime.calls.mount[0].disposeCount, 1)
+  assert.equal(runtime.calls.disposed.length, 1)
+
+  const second = h.orchestrator.dispatch('dm-emp-frontend', '第二次 MCP 会话')
+  assert.equal((await waitJob(h, second.id)).status, 'done')
+  assert.deepEqual(h.resumed, [sessionId])
+  assert.equal(h.created.length, 1)
+  assert.equal(h.store.getEmployee('emp-frontend').sessionId, sessionId)
+  const secondAgent = h.live.get(sessionId).agent
+  assert.notEqual(secondAgent, firstAgent)
+  assert.equal(runtime.calls.mount.length, 2)
+  assert.equal(runtime.calls.mount[1].agent, secondAgent)
+  assert.deepEqual(runtime.calls.mount[1].servers, [mcpHttp('api')])
+  assert.equal(runtime.calls.mount[1].disposeCount, 0)
+  assert.match(chatMessages(h, 'dm-emp-frontend').at(-1).text, /前端开发 已处理/)
+})
+
+test('reloadEmployeeSession rejects a busy employee and keeps MCP attached', async (t) => {
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  let entered
+  const arrived = new Promise((resolve) => {
+    entered = resolve
+  })
+  const runtime = createMcpRuntime()
+  const h = createHarness({
+    employees: { 'emp-backend': { mcpServers: [mcpStdio('fs')] } },
+    mcpRuntime: runtime,
+    respond({ employee, text }) {
+      if (employee?.id === 'emp-backend' && text.includes('用户消息：占住后端')) {
+        entered()
+        return gate.then(() => '后端任务完成')
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-backend', '占住后端')
+  await arrived
+  const sessionId = h.store.getEmployee('emp-backend').sessionId
+  assert.ok(sessionId)
+  assert.equal(runtime.calls.mount.length, 1)
+
+  await assert.rejects(
+    h.orchestrator.reloadEmployeeSession('emp-backend'),
+    (error) => error.status === 409 && error.code === 'ORG_EMPLOYEE_BUSY',
+  )
+  assert.equal(h.store.getEmployee('emp-backend').sessionId, sessionId)
+  assert.equal(h.live.has(sessionId), true)
+  assert.equal(runtime.calls.mount[0].disposeCount, 0)
+  assert.equal(runtime.calls.disposed.length, 0)
+
+  release()
+  assert.equal((await waitJob(h, job.id)).status, 'done')
+  await h.orchestrator.reloadEmployeeSession('emp-backend')
+  assert.equal(runtime.calls.mount[0].disposeCount, 1)
+  assert.equal(h.store.getEmployee('emp-backend').sessionId, sessionId)
+})
+
+test('reloadEmployeeSession rejects a worker still participating in a router job', async (t) => {
+  let releaseBackend
+  const backendGate = new Promise((resolve) => {
+    releaseBackend = resolve
+  })
+  let enteredBackend
+  const backendEntered = new Promise((resolve) => {
+    enteredBackend = resolve
+  })
+  const runtime = createMcpRuntime()
+  const h = createHarness({
+    employees: {
+      'emp-frontend': { mcpServers: [mcpStdio('fs')] },
+      'emp-backend': { mcpServers: [mcpStdio('be')] },
+    },
+    mcpRuntime: runtime,
+    respond({ employee, text }) {
+      if (employee?.id === 'emp-backend' && text.includes('工单说明：')) {
+        enteredBackend()
+        return backendGate.then(() => '后端已完成工单。')
+      }
+      return baseRespond({ text, employee })
+    },
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('group-main', '请团队完成登录功能')
+  await backendEntered
+  // The frontend worker has finished its own turn, but the router job still owns it.
+  await waitFor(
+    () => !h.orchestrator.isEmployeeBusy('emp-frontend')
+      && h.orchestrator.employeeInActiveJob('emp-frontend'),
+    'frontend worker turn to finish inside the router job',
+  )
+  const frontendSession = h.store.getEmployee('emp-frontend').sessionId
+  assert.ok(frontendSession)
+  const frontendMount = runtime.calls.mount.find(
+    (entry) => entry.agent === h.live.get(frontendSession).agent,
+  )
+  assert.ok(frontendMount)
+
+  await assert.rejects(
+    h.orchestrator.reloadEmployeeSession('emp-frontend'),
+    (error) => error.status === 409 && error.code === 'ORG_EMPLOYEE_BUSY',
+  )
+  assert.equal(frontendMount.disposeCount, 0)
+  assert.equal(h.store.getEmployee('emp-frontend').sessionId, frontendSession)
+
+  releaseBackend()
+  assert.equal((await waitJob(h, job.id)).status, 'done')
+  assert.equal(h.orchestrator.employeeInActiveJob('emp-frontend'), false)
+  await h.orchestrator.reloadEmployeeSession('emp-frontend')
+  assert.equal(frontendMount.disposeCount, 1)
+})
+
+test('resetEmployeeSession releases MCP attachments and remounts them on the next session', async (t) => {
+  const runtime = createMcpRuntime()
+  const h = createHarness({
+    employees: { 'emp-product-manager': { mcpServers: [mcpHttp('api')] } },
+    mcpRuntime: runtime,
+  })
+  t.after(cleanup(h))
+
+  const first = h.orchestrator.dispatch('dm-emp-product-manager', '第一次会话')
+  assert.equal((await waitJob(h, first.id)).status, 'done')
+  const firstSession = h.store.getEmployee('emp-product-manager').sessionId
+  assert.ok(firstSession)
+  assert.equal(runtime.calls.mount.length, 1)
+
+  h.store.saveEmployee({ id: 'emp-product-manager', agentPreset: 'organization-employee' })
+  await h.orchestrator.resetEmployeeSession('emp-product-manager')
+  assert.equal(h.store.getEmployee('emp-product-manager').sessionId, null)
+  assert.equal(h.live.has(firstSession), false)
+  assert.equal(runtime.calls.mount[0].disposeCount, 1)
+  assert.equal(runtime.calls.disposed.length, 1)
+
+  const second = h.orchestrator.dispatch('dm-emp-product-manager', '第二次会话')
+  assert.equal((await waitJob(h, second.id)).status, 'done')
+  const secondSession = h.store.getEmployee('emp-product-manager').sessionId
+  assert.ok(secondSession)
+  assert.notEqual(secondSession, firstSession)
+  assert.equal(runtime.calls.mount.length, 2)
+  assert.deepEqual(runtime.calls.mount[1].servers, [mcpHttp('api')])
+  assert.match(chatMessages(h, 'dm-emp-product-manager').at(-1).text, /产品经理 已处理/)
+})
+
+test('employeeDeleted waits for an in-flight MCP mount before disposing its handle', async (t) => {
+  let releaseMount
+  const mountGate = new Promise((resolve) => {
+    releaseMount = resolve
+  })
+  let mountEntered
+  const entered = new Promise((resolve) => {
+    mountEntered = resolve
+  })
+  const runtime = createMcpRuntime({
+    mount: (record) => {
+      mountEntered()
+      return mountGate.then(() => ({
+        warnings: [],
+        async dispose() {
+          record.disposeCount += 1
+        },
+      }))
+    },
+  })
+  const h = createHarness({
+    employees: { 'emp-frontend': { mcpServers: [mcpStdio('fs')] } },
+    mcpRuntime: runtime,
+  })
+  t.after(cleanup(h))
+
+  const opening = h.orchestrator.openEmployee('emp-frontend')
+  await entered
+  const sessionId = h.store.getEmployee('emp-frontend').sessionId
+  assert.ok(sessionId)
+  assert.equal(runtime.calls.mount.length, 1)
+
+  // The deletion starts while the mount is still in flight; it must wait for
+  // the mount to settle and then dispose the handle it produces.
+  const deleting = h.orchestrator.employeeDeleted('emp-frontend', sessionId)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(runtime.calls.mount[0].disposeCount, 0)
+  assert.equal(h.live.has(sessionId), true)
+
+  releaseMount()
+  const [opened] = await Promise.all([opening, deleting])
+  assert.equal(opened.sessionId, sessionId)
+  assert.equal(runtime.calls.mount[0].disposeCount, 1)
+  assert.equal(h.live.has(sessionId), false)
+  assert.deepEqual(h.disposedSessions, [sessionId])
+})
+
+test('employeeDeleted releases MCP attachments and the session handle', async (t) => {
+  const runtime = createMcpRuntime()
+  const h = createHarness({
+    employees: { 'emp-frontend': { mcpServers: [mcpStdio('fs')] } },
+    mcpRuntime: runtime,
+  })
+  t.after(cleanup(h))
+
+  const job = h.orchestrator.dispatch('dm-emp-frontend', '创建待删除员工会话')
+  assert.equal((await waitJob(h, job.id)).status, 'done')
+  const sessionId = h.store.getEmployee('emp-frontend').sessionId
+  assert.ok(sessionId)
+  assert.equal(runtime.calls.mount.length, 1)
+
+  await h.orchestrator.employeeDeleted('emp-frontend', sessionId)
+  assert.equal(runtime.calls.mount[0].disposeCount, 1)
+  assert.equal(runtime.calls.disposed.length, 1)
+  assert.equal(h.live.has(sessionId), false)
+  assert.deepEqual(h.disposedSessions, [sessionId])
+})
+
+test('dispose releases every MCP attachment before agent handles', async (t) => {
+  const runtime = createMcpRuntime()
+  const h = createHarness({
+    employees: {
+      'emp-frontend': { mcpServers: [mcpStdio('fs')] },
+      'emp-backend': { mcpServers: [mcpHttp('api')] },
+    },
+    mcpRuntime: runtime,
+  })
+  t.after(cleanup(h))
+
+  const frontend = h.orchestrator.dispatch('dm-emp-frontend', '前端')
+  const backend = h.orchestrator.dispatch('dm-emp-backend', '后端')
+  assert.equal((await waitJob(h, frontend.id)).status, 'done')
+  assert.equal((await waitJob(h, backend.id)).status, 'done')
+  assert.equal(runtime.calls.mount.length, 2)
+  assert.equal(runtime.calls.disposed.length, 0)
+
+  await h.orchestrator.dispose()
+  assert.equal(runtime.calls.disposed.length, 2)
+  assert.ok(runtime.calls.mount.every((entry) => entry.disposeCount === 1))
+  assert.equal(h.live.size, 0)
 })

@@ -18,6 +18,10 @@
     "icon.svg",
     "README.md"
   ],
+  "peerDependencies": {
+    "@deepseek-ai/dsh-mcp-client": ">=0.4.0-alpha.1 <0.5.0",
+    "@deepseek-ai/dsh-scope": ">=0.4.0-alpha.1 <0.5.0"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

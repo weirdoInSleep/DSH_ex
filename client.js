@@ -73,6 +73,49 @@ window.__ModuleLoader__.load({
         description: '旧会话兼容预设：保留给已有会话的员工，工具集已升级为完整 DSH 原生工具集。',
       }),
     ]);
+    const MCP_LIMITS = Object.freeze({
+      servers: 8,
+      serverName: 32,
+      command: 2000,
+      args: 128,
+      argLength: 4000,
+      envEntries: 128,
+      envKey: 200,
+      envValue: 8000,
+      cwd: 2000,
+      url: 2000,
+      headers: 128,
+      headerKey: 200,
+      headerValue: 8000,
+      extraBytes: 32768,
+    });
+    const MCP_SERVER_NAME_PATTERN = new RegExp('^[A-Za-z0-9_-]{1,' + MCP_LIMITS.serverName + '}$');
+    const MCP_TRANSPORTS = Object.freeze([
+      Object.freeze({ value: 'stdio', label: 'stdio（本地进程）' }),
+      Object.freeze({ value: 'streamable-http', label: 'streamable-http（远程 HTTP）' }),
+    ]);
+    const MCP_RESERVED_KEYS = Object.freeze([
+      'serverName', 'transport', 'command', 'args', 'env', 'cwd', 'url', 'headers',
+    ]);
+    const MCP_BLOCKED_EXTRA_KEYS = Object.freeze(['__proto__', 'prototype', 'constructor']);
+    const MCP_ENV_LINE_OPTIONS = Object.freeze({
+      separator: '=',
+      trimValue: false,
+      label: '环境变量',
+      example: 'KEY=VALUE',
+      entryLimit: MCP_LIMITS.envEntries,
+      keyLimit: MCP_LIMITS.envKey,
+      valueLimit: MCP_LIMITS.envValue,
+    });
+    const MCP_HEADER_LINE_OPTIONS = Object.freeze({
+      separator: ':',
+      trimValue: true,
+      label: '请求头',
+      example: 'Name: Value',
+      entryLimit: MCP_LIMITS.headers,
+      keyLimit: MCP_LIMITS.headerKey,
+      valueLimit: MCP_LIMITS.headerValue,
+    });
     const CHAT_VISIBILITY_CHOICES = Object.freeze([
       Object.freeze({ value: 'all', label: '项目内所有群聊可见（含未加入的群）' }),
       Object.freeze({ value: 'groups', label: '仅可参与自己加入的群聊' }),
@@ -376,6 +419,243 @@ window.__ModuleLoader__.load({
       return choices;
     }
 
+    function mcpToolPrefix(serverName) {
+      const name = typeof serverName === 'string' ? serverName.trim() : '';
+      return 'mcp__' + (name || '<名称>') + '__<工具>';
+    }
+
+    function splitMcpLines(text) {
+      return (typeof text === 'string' ? text : '').split(/\r\n|\n|\r/);
+    }
+
+    function stableJson(value) {
+      if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
+      if (value && typeof value === 'object') {
+        return '{' + Object.keys(value).sort()
+          .map((key) => JSON.stringify(key) + ':' + stableJson(value[key]))
+          .join(',') + '}';
+      }
+      const encoded = JSON.stringify(value);
+      return encoded === undefined ? 'null' : encoded;
+    }
+
+    function isHttpUrl(value) {
+      try {
+        const parsed = new URL(String(value));
+        return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+          && Boolean(parsed.hostname)
+          && !/\s/.test(String(value));
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function parseMcpArgsText(text) {
+      return splitMcpLines(text)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+    }
+
+    function parseMcpKeyValueText(text, options) {
+      const value = {};
+      const errors = [];
+      splitMcpLines(text).forEach((rawLine, lineIndex) => {
+        if (rawLine.trim() === '') return;
+        const separatorAt = rawLine.indexOf(options.separator);
+        if (separatorAt < 0) {
+          errors.push(options.label + '第 ' + (lineIndex + 1) + ' 行格式错误：应为 ' + options.example);
+          return;
+        }
+        const key = rawLine.slice(0, separatorAt).trim();
+        const rawValue = rawLine.slice(separatorAt + options.separator.length);
+        const itemValue = options.trimValue ? rawValue.trim() : rawValue;
+        if (!key) {
+          errors.push(options.label + '第 ' + (lineIndex + 1) + ' 行的名称不能为空');
+          return;
+        }
+        if (key.length > options.keyLimit) {
+          errors.push(options.label + '第 ' + (lineIndex + 1) + ' 行的名称不能超过 ' + options.keyLimit + ' 个字符');
+        }
+        if (itemValue.length > options.valueLimit) {
+          errors.push(options.label + '第 ' + (lineIndex + 1) + ' 行的值不能超过 ' + options.valueLimit + ' 个字符');
+        }
+        value[key] = itemValue;
+      });
+      if (Object.keys(value).length > options.entryLimit) {
+        errors.push(options.label + '最多 ' + options.entryLimit + ' 项');
+      }
+      return { value, errors };
+    }
+
+    function parseMcpAdvancedText(text) {
+      const raw = typeof text === 'string' ? text.trim() : '';
+      if (!raw) return { extras: {}, errors: [] };
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_) {
+        return { extras: {}, errors: ['高级配置不是合法的 JSON'] };
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { extras: {}, errors: ['高级配置必须是 JSON 对象'] };
+      }
+      const extras = {};
+      const errors = [];
+      Object.keys(parsed).forEach((key) => {
+        if (MCP_RESERVED_KEYS.indexOf(key) >= 0) {
+          errors.push('高级配置不能包含保留字段「' + key + '」，请改在表单字段中填写');
+        } else if (MCP_BLOCKED_EXTRA_KEYS.indexOf(key) >= 0) {
+          errors.push('高级配置不支持字段「' + key + '」');
+        } else if (key === 'oauth' && parsed[key] !== undefined) {
+          errors.push('暂不支持 OAuth；请改用请求头/环境变量，或 ${credential:REF} 模板配合 expandTemplates');
+        } else {
+          extras[key] = parsed[key];
+        }
+      });
+      let encoded;
+      try {
+        encoded = JSON.stringify(extras);
+      } catch (_) {
+        errors.push('高级配置无法序列化为 JSON');
+      }
+      if (typeof encoded === 'string' && new TextEncoder().encode(encoded).length > MCP_LIMITS.extraBytes) {
+        errors.push('高级配置不能超过 ' + MCP_LIMITS.extraBytes + ' 字节');
+      }
+      return { extras, errors };
+    }
+
+    function formatMcpKeyValueLines(value, separator) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return '';
+      return Object.keys(value).map((key) => {
+        const raw = value[key];
+        const text = typeof raw === 'string'
+          ? raw
+          : (raw === null || raw === undefined ? '' : String(raw));
+        return key + separator + text;
+      }).join('\n');
+    }
+
+    function createMcpFormEntry(server) {
+      const source = server && typeof server === 'object' && !Array.isArray(server) ? server : {};
+      const extras = {};
+      Object.keys(source).forEach((key) => {
+        if (MCP_RESERVED_KEYS.indexOf(key) < 0) extras[key] = source[key];
+      });
+      let advancedText = '';
+      if (Object.keys(extras).length > 0) {
+        try {
+          advancedText = JSON.stringify(extras, null, 2);
+        } catch (_) {
+          advancedText = '';
+        }
+      }
+      return {
+        serverName: typeof source.serverName === 'string' ? source.serverName : '',
+        transport: source.transport === 'streamable-http' ? 'streamable-http' : 'stdio',
+        command: typeof source.command === 'string' ? source.command : '',
+        argsText: Array.isArray(source.args)
+          ? source.args.filter((arg) => typeof arg === 'string').join('\n')
+          : '',
+        envText: formatMcpKeyValueLines(source.env, '='),
+        cwd: typeof source.cwd === 'string' ? source.cwd : '',
+        url: typeof source.url === 'string' ? source.url : '',
+        headersText: formatMcpKeyValueLines(source.headers, ': '),
+        advancedText,
+      };
+    }
+
+    function employeeMcpServersToForm(employee) {
+      const raw = employee && employee.mcpServers;
+      const list = Array.isArray(raw) ? raw : [];
+      return list.map((server) => createMcpFormEntry(server));
+    }
+
+    function newMcpFormEntry() {
+      return createMcpFormEntry({ transport: 'stdio' });
+    }
+
+    function mcpSummary(servers) {
+      const list = Array.isArray(servers)
+        ? servers.filter((server) => server && typeof server === 'object' && !Array.isArray(server))
+        : [];
+      if (list.length === 0) return { label: 'MCP：未配置', title: '未配置 MCP 服务器' };
+      const names = list.map((server) => {
+        const name = typeof server.serverName === 'string' ? server.serverName.trim() : '';
+        return name || '未命名';
+      });
+      return {
+        label: 'MCP：' + list.length + ' 个',
+        title: 'MCP 服务器：' + names.join('、') + ' · 仅该员工本人可用（原生子代理不继承）',
+      };
+    }
+
+    function buildMcpServers(entries) {
+      const list = Array.isArray(entries) ? entries : [];
+      const servers = [];
+      const errors = [];
+      if (list.length > MCP_LIMITS.servers) {
+        errors.push('每个员工最多配置 ' + MCP_LIMITS.servers + ' 个 MCP 服务器');
+      }
+      const seenNames = new Set();
+      list.forEach((entry, index) => {
+        const source = entry && typeof entry === 'object' ? entry : {};
+        const where = '第 ' + (index + 1) + ' 个 MCP 服务器';
+        const serverName = typeof source.serverName === 'string' ? source.serverName.trim() : '';
+        const namePrefix = serverName ? where + '（' + serverName + '）' : where;
+        const entryErrors = [];
+        const nameValid = Boolean(serverName) && MCP_SERVER_NAME_PATTERN.test(serverName);
+        if (!serverName) {
+          entryErrors.push('请填写名称 serverName');
+        } else if (!nameValid) {
+          entryErrors.push('名称无效：只能使用字母、数字、下划线和连字符，长度 1–' + MCP_LIMITS.serverName);
+        } else if (seenNames.has(serverName)) {
+          entryErrors.push('名称重复，同一员工内必须唯一');
+        }
+        if (nameValid) seenNames.add(serverName);
+        let config = null;
+        if (source.transport === 'stdio') {
+          const command = typeof source.command === 'string' ? source.command.trim() : '';
+          if (!command) entryErrors.push('请填写启动命令 command');
+          else if (command.length > MCP_LIMITS.command) {
+            entryErrors.push('启动命令不能超过 ' + MCP_LIMITS.command + ' 个字符');
+          }
+          const args = parseMcpArgsText(source.argsText);
+          if (args.length > MCP_LIMITS.args) {
+            entryErrors.push('参数最多 ' + MCP_LIMITS.args + ' 个');
+          }
+          args.forEach((arg, argIndex) => {
+            if (arg.length > MCP_LIMITS.argLength) {
+              entryErrors.push('第 ' + (argIndex + 1) + ' 个参数不能超过 ' + MCP_LIMITS.argLength + ' 个字符');
+            }
+          });
+          const env = parseMcpKeyValueText(source.envText, MCP_ENV_LINE_OPTIONS);
+          entryErrors.push(...env.errors);
+          const cwd = typeof source.cwd === 'string' ? source.cwd.trim() : '';
+          if (cwd.length > MCP_LIMITS.cwd) {
+            entryErrors.push('工作目录 cwd 不能超过 ' + MCP_LIMITS.cwd + ' 个字符');
+          }
+          config = { serverName, transport: 'stdio', command, args, env: env.value };
+          if (cwd) config.cwd = cwd;
+        } else if (source.transport === 'streamable-http') {
+          const url = typeof source.url === 'string' ? source.url.trim() : '';
+          if (!url) entryErrors.push('请填写 URL');
+          else if (!isHttpUrl(url)) entryErrors.push('URL 必须是合法的 http(s) 地址');
+          else if (url.length > MCP_LIMITS.url) entryErrors.push('URL 不能超过 ' + MCP_LIMITS.url + ' 个字符');
+          const headers = parseMcpKeyValueText(source.headersText, MCP_HEADER_LINE_OPTIONS);
+          entryErrors.push(...headers.errors);
+          config = { serverName, transport: 'streamable-http', url, headers: headers.value };
+        } else {
+          entryErrors.push('请选择传输方式（stdio 或 streamable-http）');
+        }
+        const advanced = parseMcpAdvancedText(source.advancedText);
+        entryErrors.push(...advanced.errors);
+        if (config && advanced.errors.length === 0) Object.assign(config, advanced.extras);
+        entryErrors.forEach((message) => errors.push(namePrefix + '：' + message));
+        if (config && entryErrors.length === 0) servers.push(config);
+      });
+      return { servers, errors };
+    }
+
     function normalizeContext(context, fallbackSessionId) {
       const source = context && typeof context === 'object' ? context : {};
       return {
@@ -565,6 +845,7 @@ window.__ModuleLoader__.load({
         agentPreset: defaultAgentPresetFor(source),
         permissionPreset: typeof source.permissionPreset === 'string' ? source.permissionPreset : '',
         orgPermissions: normalizeOrgPermissions(source.orgPermissions),
+        mcpServers: employeeMcpServersToForm(source),
       };
     }
 
@@ -2621,6 +2902,99 @@ input.dsh-org-color {
   line-height: 1.5;
 }
 
+/* MCP tool connections */
+.dsh-org-mcp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.dsh-org-mcp-errors {
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--dsh-org-danger) 45%, transparent);
+  border-radius: 8px;
+  background: var(--dsh-org-danger-tint);
+  color: var(--dsh-org-text);
+  font-size: 10px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.dsh-org-mcp-errors-title {
+  margin-bottom: 2px;
+  font-weight: 600;
+}
+.dsh-org-mcp-errors-list {
+  margin: 0;
+  padding-left: 16px;
+}
+.dsh-org-mcp-errors-list li + li { margin-top: 2px; }
+.dsh-org-mcp-empty {
+  padding: 9px 10px;
+  border: 1px dashed var(--dsh-org-border);
+  border-radius: 8px;
+  background: var(--dsh-org-surface);
+  color: var(--dsh-org-text-3);
+  font-size: 10px;
+  line-height: 1.55;
+  text-align: center;
+}
+.dsh-org-mcp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.dsh-org-mcp-card {
+  gap: 7px;
+  padding: 8px 9px;
+}
+.dsh-org-mcp-card-head { align-items: center; }
+.dsh-org-mcp-card-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  min-width: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--dsh-org-text-2);
+}
+.dsh-org-mcp-tool-preview {
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9px;
+  font-weight: 400;
+  color: var(--dsh-org-text-3);
+  overflow-wrap: anywhere;
+}
+.dsh-org-mcp-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px 9px;
+  align-items: start;
+}
+.dsh-org-mcp-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+}
+.dsh-org-mcp-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dsh-org-mcp-reload {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--dsh-org-warn) 42%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--dsh-org-warn) 8%, transparent);
+  color: var(--dsh-org-text);
+  font-size: 10px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
 /* @所有人群聊提醒 chip */
 .dsh-org-mentionchip-all {
   border-style: dashed;
@@ -2652,6 +3026,7 @@ input.dsh-org-color {
   .dsh-org-overlay { padding: 10px; }
   .dsh-org-modal { max-height: calc(100vh - 20px); }
   .dsh-org-form-grid { grid-template-columns: minmax(0, 1fr); }
+  .dsh-org-mcp-fields { grid-template-columns: minmax(0, 1fr); }
   .dsh-org-modal-head { padding: 10px 12px 6px; }
   .dsh-org-modal-body { padding: 2px 12px 10px; }
   .dsh-org-modal-foot { padding: 9px 12px 10px; }
@@ -3640,6 +4015,7 @@ input.dsh-org-color {
         presetInfo.missing ? '当前值不在 DSH 预设名册中' : '',
         presetInfo.broken ? '当前不可用' : '',
       ].filter(Boolean).join(' · ');
+      const mcpInfo = mcpSummary(employee.mcpServers);
 
       const handleDelete = async () => {
         if (deleting) return;
@@ -3675,6 +4051,7 @@ input.dsh-org-color {
             h('div', { className: 'dsh-org-emp-perms' },
               h('span', { className: 'dsh-org-permchip is-accent', title: permissionLabel }, permissionLabel),
               h('span', { className: 'dsh-org-permchip', title: chatLabel }, chatLabel),
+              h('span', { className: 'dsh-org-permchip', title: mcpInfo.title }, mcpInfo.label),
             ),
           ),
         ),
@@ -3851,6 +4228,17 @@ input.dsh-org-color {
       const agentPresetChoices = buildAgentPresetChoices(agentPresetRoster, currentAgentPresetValue);
       const selectedAgentPreset = agentPresetChoices.find((choice) => choice.id === currentAgentPresetValue) || null;
       const agentPresetChanged = currentAgentPresetValue !== initialAgentPreset;
+      const mcpEntries = Array.isArray(form.mcpServers) ? form.mcpServers : [];
+      const mcpBuild = buildMcpServers(mcpEntries);
+      const storedMcpServers = employee && employee.mcpServers;
+      const initialMcpServers = Array.isArray(storedMcpServers) ? storedMcpServers : [];
+      const mcpChanged = Boolean(
+        isEdit && employee && employee.sessionId
+        && mcpBuild.errors.length === 0
+        && stableJson(mcpBuild.servers) !== stableJson(initialMcpServers),
+      );
+      const mcpAtLimit = mcpEntries.length >= MCP_LIMITS.servers;
+      const mcpErrorList = Array.isArray(errors.mcpServers) ? errors.mcpServers : [];
 
       const updateField = (field, value) => {
         setForm((previous) => {
@@ -3881,6 +4269,46 @@ input.dsh-org-color {
           return next;
         });
         setFormError(null);
+      };
+
+      const clearMcpErrors = () => {
+        setErrors((previous) => {
+          if (!previous.mcpServers) return previous;
+          const next = Object.assign({}, previous);
+          delete next.mcpServers;
+          return next;
+        });
+        setFormError(null);
+      };
+
+      const updateMcpEntry = (index, key, value) => {
+        setForm((previous) => {
+          const list = Array.isArray(previous.mcpServers) ? previous.mcpServers.slice() : [];
+          if (!list[index]) return previous;
+          list[index] = Object.assign({}, list[index], { [key]: value });
+          return Object.assign({}, previous, { mcpServers: list });
+        });
+        clearMcpErrors();
+      };
+
+      const addMcpEntry = () => {
+        setForm((previous) => {
+          const list = Array.isArray(previous.mcpServers) ? previous.mcpServers : [];
+          if (list.length >= MCP_LIMITS.servers) return previous;
+          return Object.assign({}, previous, { mcpServers: list.concat(newMcpFormEntry()) });
+        });
+        clearMcpErrors();
+      };
+
+      const removeMcpEntry = (index) => {
+        setForm((previous) => {
+          const list = Array.isArray(previous.mcpServers) ? previous.mcpServers : [];
+          if (!list[index]) return previous;
+          return Object.assign({}, previous, {
+            mcpServers: list.filter((_, itemIndex) => itemIndex !== index),
+          });
+        });
+        clearMcpErrors();
       };
 
       const changeApiKey = (value) => {
@@ -3970,6 +4398,7 @@ input.dsh-org-color {
         }
         const permissions = normalizeOrgPermissions(form.orgPermissions);
         const chatVisibility = permissions.chatVisibility;
+        if (mcpBuild.errors.length > 0) nextErrors.mcpServers = mcpBuild.errors;
         setErrors(nextErrors);
         if (Object.keys(nextErrors).length > 0) return;
 
@@ -3988,6 +4417,7 @@ input.dsh-org-color {
           agentPreset,
           permissionPreset,
           orgPermissions: { chatVisibility },
+          mcpServers: mcpBuild.servers,
         };
         if (isEdit) {
           payload.id = employee.id;
@@ -4081,6 +4511,172 @@ input.dsh-org-color {
       const keyHint = isEdit
         ? '已保存的 Key 不会回显。留空表示保持不变；输入新值将覆盖；清除后保存可移除。'
         : '填写后将使用该 Key 调用模型；留空则沿用默认路由。自定义 Key 会切换到 OpenAI 兼容 Provider。';
+      const renderMcpEntry = (entry, index) => {
+        const mcpField = (options) => field(Object.assign({}, options, {
+          key: 'mcp-' + index + '-' + options.key,
+        }));
+        const transport = entry.transport === 'streamable-http' ? 'streamable-http' : 'stdio';
+        const fields = [
+          mcpField({
+            key: 'serverName',
+            label: '名称 serverName',
+            required: true,
+            hint: '只能使用字母、数字、下划线和连字符（1–' + MCP_LIMITS.serverName + ' 个字符）；同一员工内唯一，不同员工可同名。工具名前缀：' + mcpToolPrefix(entry.serverName),
+            children: (id) => h('input', {
+              id,
+              className: 'dsh-org-input',
+              value: entry.serverName,
+              maxLength: MCP_LIMITS.serverName,
+              placeholder: '例如：filesystem',
+              spellCheck: false,
+              onChange: (event) => updateMcpEntry(index, 'serverName', event.target.value),
+            }),
+          }),
+          mcpField({
+            key: 'transport',
+            label: '传输方式',
+            children: (id) => h('select', {
+              id,
+              className: 'dsh-org-select',
+              value: transport,
+              onChange: (event) => updateMcpEntry(index, 'transport', event.target.value),
+            }, MCP_TRANSPORTS.map((option) => h('option', { key: option.value, value: option.value }, option.label))),
+          }),
+        ];
+        if (transport === 'stdio') {
+          fields.push(
+            mcpField({
+              key: 'command',
+              label: '启动命令 command',
+              required: true,
+              hint: '在本机启动 MCP 服务的命令，例如 npx 或可执行文件路径。',
+              children: (id) => h('input', {
+                id,
+                className: 'dsh-org-input',
+                value: entry.command,
+                maxLength: MCP_LIMITS.command,
+                placeholder: '例如：npx',
+                spellCheck: false,
+                onChange: (event) => updateMcpEntry(index, 'command', event.target.value),
+              }),
+            }),
+            mcpField({
+              key: 'cwd',
+              label: '工作目录 cwd',
+              hint: '可选；留空使用默认工作目录。',
+              children: (id) => h('input', {
+                id,
+                className: 'dsh-org-input',
+                value: entry.cwd,
+                maxLength: MCP_LIMITS.cwd,
+                placeholder: '/path/to/workspace',
+                spellCheck: false,
+                onChange: (event) => updateMcpEntry(index, 'cwd', event.target.value),
+              }),
+            }),
+            mcpField({
+              key: 'argsText',
+              label: '参数 args',
+              wide: true,
+              hint: '每行一个参数；自动去除首尾空白并忽略空行。',
+              children: (id) => h('textarea', {
+                id,
+                className: 'dsh-org-textarea dsh-org-mcp-code',
+                rows: 2,
+                value: entry.argsText,
+                spellCheck: false,
+                placeholder: '-y\n@modelcontextprotocol/server-filesystem\n/path/to/dir',
+                onChange: (event) => updateMcpEntry(index, 'argsText', event.target.value),
+              }),
+            }),
+            mcpField({
+              key: 'envText',
+              label: '环境变量 env',
+              wide: true,
+              hint: '每行一个 KEY=VALUE；按首个 = 拆分，key 去除首尾空白，value 原样保留；忽略空行。',
+              children: (id) => h('textarea', {
+                id,
+                className: 'dsh-org-textarea dsh-org-mcp-code',
+                rows: 2,
+                value: entry.envText,
+                spellCheck: false,
+                placeholder: 'API_TOKEN=${credential:MCP_TOKEN}\nLOG_LEVEL=info',
+                onChange: (event) => updateMcpEntry(index, 'envText', event.target.value),
+              }),
+            }),
+          );
+        } else {
+          fields.push(
+            mcpField({
+              key: 'url',
+              label: 'URL',
+              required: true,
+              wide: true,
+              hint: '必须为 http:// 或 https:// 地址。',
+              children: (id) => h('input', {
+                id,
+                className: 'dsh-org-input',
+                value: entry.url,
+                maxLength: MCP_LIMITS.url,
+                placeholder: 'https://example.com/mcp',
+                spellCheck: false,
+                onChange: (event) => updateMcpEntry(index, 'url', event.target.value),
+              }),
+            }),
+            mcpField({
+              key: 'headersText',
+              label: '请求头 headers',
+              wide: true,
+              hint: '每行一个 Name: Value；按首个冒号拆分，名称和值均去除首尾空白；忽略空行。',
+              children: (id) => h('textarea', {
+                id,
+                className: 'dsh-org-textarea dsh-org-mcp-code',
+                rows: 2,
+                value: entry.headersText,
+                spellCheck: false,
+                placeholder: 'Authorization: Bearer ${credential:MCP_TOKEN}\nX-Project: demo',
+                onChange: (event) => updateMcpEntry(index, 'headersText', event.target.value),
+              }),
+            }),
+          );
+        }
+        fields.push(
+          mcpField({
+            key: 'advancedText',
+            label: '高级配置（JSON，可选）',
+            wide: true,
+            hint: '填写除 serverName、transport、command、args、env、cwd、url、headers 之外的 DSH mcp-client 字段（如 toolLoading、startupTimeoutMs、failOnStartupError、toolCallTimeoutMs、reconnect、expandTemplates 等；具体以服务端 DSH 校验为准）。',
+            children: (id) => h('textarea', {
+              id,
+              className: 'dsh-org-textarea dsh-org-mcp-code',
+              rows: 3,
+              value: entry.advancedText,
+              spellCheck: false,
+              placeholder: '{\n  "toolLoading": "on-demand",\n  "expandTemplates": true\n}',
+              onChange: (event) => updateMcpEntry(index, 'advancedText', event.target.value),
+            }),
+          }),
+        );
+        return h('div', { key: 'mcp-' + index, className: 'dsh-org-card dsh-org-mcp-card' },
+          h('div', { className: 'dsh-org-card-head dsh-org-mcp-card-head' },
+            h('div', { className: 'dsh-org-mcp-card-title' },
+              h('span', null, 'MCP 服务器 ' + (index + 1)),
+              entry.serverName && entry.serverName.trim()
+                ? h('span', { className: 'dsh-org-mcp-tool-preview' }, mcpToolPrefix(entry.serverName))
+                : null,
+            ),
+            h('button', {
+              type: 'button',
+              className: 'dsh-org-btn dsh-org-btn-sm dsh-org-btn-danger-ghost',
+              disabled: saving,
+              title: '删除该 MCP 服务器',
+              'aria-label': '删除 MCP 服务器 ' + (index + 1),
+              onClick: () => removeMcpEntry(index),
+            }, '删除'),
+          ),
+          h('div', { className: 'dsh-org-mcp-fields' }, ...fields),
+        );
+      };
 
       return h(Modal, {
         title: isEdit ? '编辑员工' : '添加员工',
@@ -4214,6 +4810,45 @@ input.dsh-org-color {
               'standard 提供完整 DSH 工具集（含原生子代理、文件/终端、技能、Web、上下文压缩等）。'
               + '预设由 DSH 统一管理：可在 DSH 的 Creator 模式中创建或自定义预设，然后回到这里选择。'
               + '已有会话的员工更换预设时，系统会自动开启新的员工会话（旧 DSH 会话仍保留，系统聊天记录不受影响）；员工正在执行任务时需等待任务结束后再切换。',
+            ),
+          ),
+          h('div', { className: 'dsh-org-form-section' }, 'MCP 工具连接'),
+          h('div', { className: 'dsh-org-mcp-section' },
+            h('p', { className: 'dsh-org-perm-note', role: 'note' },
+              '默认不连接任何 MCP 服务器。每项配置一个 MCP 服务器，最多 ' + MCP_LIMITS.servers + ' 个；MCP 工具、instructions 与 resources 按 Agent 作用域挂载，仅该员工本人可用（原生子代理不继承），工具名形如 mcp__<名称>__<工具>。'
+              + 'env / headers 会以明文保存并回显给已授权的组织用户；如包含密钥，建议使用 DSH credential 模板 ${credential:REF} 并设置高级配置 "expandTemplates": true，或仅保存非敏感配置。',
+            ),
+            mcpErrorList.length > 0
+              ? h('div', { className: 'dsh-org-mcp-errors', role: 'alert' },
+                  h('div', { className: 'dsh-org-mcp-errors-title' }, '请修正以下 MCP 配置：'),
+                  h('ul', { className: 'dsh-org-mcp-errors-list' },
+                    mcpErrorList.map((message, index) => h('li', { key: 'mcp-error-' + index }, message)),
+                  ),
+                )
+              : null,
+            mcpChanged
+              ? h('div', { className: 'dsh-org-mcp-reload', role: 'note' },
+                  '保存后会重新加载该员工的 MCP 连接（保留 DSH 会话上下文；员工忙碌时需等待任务结束）'
+                  + (agentPresetChanged
+                    ? '。同时切换 Agent 预设时，将改为开启新的员工会话（旧 DSH 会话仍保留）。'
+                    : '。'),
+                )
+              : null,
+            mcpEntries.length === 0
+              ? h('div', { className: 'dsh-org-mcp-empty' }, '尚未配置 MCP 服务器；默认不连接任何 MCP 工具。')
+              : h('div', { className: 'dsh-org-mcp-list' }, mcpEntries.map(renderMcpEntry)),
+            h('div', { className: 'dsh-org-mcp-actions' },
+              h('button', {
+                type: 'button',
+                className: 'dsh-org-btn dsh-org-btn-sm',
+                disabled: saving || mcpAtLimit,
+                title: mcpAtLimit ? '最多配置 ' + MCP_LIMITS.servers + ' 个 MCP 服务器' : '添加 MCP 服务器',
+                onClick: addMcpEntry,
+              }, iconPlus(13), '添加 MCP 服务器'),
+              h('span', { className: 'dsh-org-field-hint' },
+                '已配置 ' + mcpEntries.length + ' / ' + MCP_LIMITS.servers + ' 个'
+                + (mcpAtLimit ? '（已达上限）' : ''),
+              ),
             ),
           ),
           h('div', { className: 'dsh-org-form-section' }, '组织权限'),

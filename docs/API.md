@@ -1,21 +1,26 @@
 # Organization plugin — implementation contract
 
 This file is the contract between the host routes, the browser bundle, and the
-orchestrator. Everything listed here is implemented by the plugin itself; it
-does not depend on private DSH packages.
+orchestrator. Everything listed here is implemented by the plugin itself; MCP
+tool connections reuse DSH's native `@deepseek-ai/dsh-mcp-client` and
+`@deepseek-ai/dsh-scope` packages (peer dependencies) rather than implementing
+MCP inside the plugin.
 
 The organization is **project-scoped**: one project is bound to one DSH
-workspace, and team, employees, chats and API keys live in that project's
-independent store. Requests are attributed to a project through `sessionId`.
+workspace, and team, employees, chats, MCP server configs and API keys live in
+that project's independent store. Requests are attributed to a project through
+`sessionId`.
 
 The plugin keeps the organization layer (projects, employees, the reporting
 tree, group and DM chats, group routing, images, chat visibility and DSH
 execution permission presets). Employee tools, skills, native subagents and
-context compaction come from **DSH Agent presets** (`agentPreset`). The plugin
-no longer emits immediate acknowledgements and does not provide a
-cross-employee delegation tool; group routing is the only organization-level
-dispatch layer it provides. Native DSH Agent Teams are not used to replace the
-persistent employee organization.
+context compaction come from **DSH Agent presets** (`agentPreset`); each
+employee can also have DSH-native MCP servers (`mcpServers`) mounted in its own
+Agent scope (see [Employee MCP servers](#employee-mcp-servers)). The plugin no
+longer emits immediate acknowledgements and does not provide a cross-employee
+delegation tool; group routing is the only organization-level dispatch layer it
+provides. Native DSH Agent Teams are not used to replace the persistent
+employee organization.
 
 ## HTTP conventions
 
@@ -101,7 +106,11 @@ the full state envelope:
   never `apiKey`; every chat has `messages` in chronological order. Historical
   acknowledgement messages (`kind: "ack"`) are **not** stripped from the
   snapshot; the browser hides them and the orchestrator excludes them from
-  prompt transcripts (see [State model](#state-model)).
+  prompt transcripts (see [State model](#state-model)). Employee `mcpServers`
+  are included in full, including plaintext `env`/`headers`, and are not masked
+  (the browser renders these values only in the employee edit form; employee
+  cards show only counts and server names). No MCP connection/startup status or
+  warning list is included in state.
 - `jobs` is the project's recent orchestrator job list in insertion order
   (oldest first; finished jobs are trimmed to keep at most 24).
 - `project` is the project metadata from `projects.json` (see below).
@@ -125,9 +134,9 @@ the full state envelope:
 ### `GET /api/organization.state?sessionId=…`
 
 Returns the state envelope, including the current DSH Agent preset roster
-(`agentPresets`). When no project exists, still returns `200` with `state: null`.
-If the session cannot be resolved: `400` when `sessionId` is missing,
-`409 ORG_SESSION_UNBOUND` otherwise.
+(`agentPresets`) and each employee's MCP configuration. When no project exists,
+still returns `200` with `state: null`. If the session cannot be resolved:
+`400` when `sessionId` is missing, `409 ORG_SESSION_UNBOUND` otherwise.
 
 ### `POST /api/organization.project.create`
 
@@ -137,7 +146,7 @@ Body: `{ "sessionId": "…", "teamName": "…" }` (`teamName` optional).
   when supplied, otherwise the workspace title (or workspace id as last
   resort). Seeds the store with the six default roles, default chats, and team
   router; seeded employees use `agentPreset: "standard"` and
-  `orgPermissions: { "chatVisibility": "all" }`. Captures
+  `orgPermissions: { "chatVisibility": "all" }`, with `mcpServers: []`. Captures
   `project.defaultPermissionPreset` from the current session's DSH preset (see
   [DSH permission presets](#dsh-permission-presets)). If `teamName` is present
   it must be a non-empty trimmed string of at most 60 characters.
@@ -176,6 +185,46 @@ Body: `{ "sessionId": "…", "employee": { … } }`.
     `ORG_UNKNOWN_AGENT_PRESET`.
   - Omitted on update: the stored value is kept. New employees default to
     `standard`. No roster validation runs when the field is omitted.
+- `mcpServers`:
+  - When present: `null` or `[]` normalizes to an empty list; otherwise the
+    value must be an array of at most 8 objects. Structural normalization
+    (`src/mcp-config.js`) runs first, followed by DSH's
+    `McpClientHost.validate` through the orchestrator (`src/mcp-dsh.js`). Any
+    structural or DSH validation failure returns `400 ORG_BAD_MCP` (DSH
+    validation failures use the message prefix `MCP 配置无效：`; unsupported
+    fields, templates and policy violations are rejected there). If a
+    non-empty list is validated while the DSH MCP runtime cannot be loaded,
+    the route returns `503 ORG_MCP_UNAVAILABLE`. Empty lists skip runtime
+    validation. Omitted on update: the stored list is kept. New employees
+    default to `[]`.
+  - Structural rules: each entry needs `serverName`
+    (`[A-Za-z0-9_-]{1,32}`, unique within the employee) and `transport`
+    (`stdio` or `streamable-http`). `stdio` requires `command` and accepts
+    `args` (string array, default `[]`), `env` (string map, default `{}`) and
+    `cwd`; `streamable-http` requires an http(s) `url` and accepts `headers`
+    (string map, default `{}`). Reserved keys for the other transport are
+    dropped. Every other top-level key is passed through as a DSH mcp-client
+    advanced field (for example `toolLoading`, `startupTimeoutMs`,
+    `toolCallTimeoutMs`, `closeTimeoutMs`, `failOnStartupError`,
+    `expandTemplates`, `maxInstructionBytes`, `catalogDescriptionMaxLength`,
+    `reconnect`); DSH validates them. `__proto__`, `prototype` and
+    `constructor` are rejected; `oauth` is not supported and is rejected with
+    `400 ORG_BAD_MCP`. Advanced fields must be JSON-serializable and at most
+    32768 UTF-8 bytes per server. See [Limits](#limits) for per-field limits.
+  - Validation does not probe server connectivity. Saving MCP configuration
+    only validates and stores it; it does not create a DSH session or mount
+    MCP servers. Mounting happens when an employee Agent is created or resumed
+    through the organization plugin (see [Employee MCP servers](#employee-mcp-servers)).
+    `env` and `headers` are stored and returned in plaintext (see
+    [State envelope](#state-envelope)); prefer `${credential:REF}` templates
+    with `expandTemplates: true` or non-sensitive values over raw secrets.
+  - If the normalized list differs from the stored one (stable comparison
+    ignoring object key order; list order and values count) and the employee
+    is busy or still participating in a queued/running job (`isEmployeeBusy`
+    or `employeeInActiveJob`), the save returns `409 ORG_EMPLOYEE_BUSY` before
+    writing, with an MCP-specific message. Re-saving an equivalent list
+    (including key-order-only differences) is allowed while busy. Provided
+    lists are still validated.
 - Switching the Agent preset for an existing employee:
   - When an update supplies an `agentPreset` different from the stored one, the
     host checks both the busy state (`isEmployeeBusy`) and active-job
@@ -197,14 +246,31 @@ Body: `{ "sessionId": "…", "employee": { … } }`.
     prompt transcripts still include the organization chat history.
   - If the reset fails (for example, the employee became busy or started
     participating in a job in the meantime, or disposing the live handle
-    failed), `agentPreset` is rolled back to its previous value and the
-    orchestrator's model/adapter sync is refreshed. Other fields saved by the
-    same request (`name`, `model`, `apiKey`, …) remain saved. On a failed reset,
-    `sessionId` is unchanged; when disposal fails, the live handle remains
-    registered. The error is returned to the caller.
-- Updates that do not supply a different `agentPreset` are allowed while the
-  employee is busy or still participating in a job, and keep the existing
-  session.
+    failed), `agentPreset` is rolled back to its previous value and
+    `mcpServers` is restored to its previous value as well; the orchestrator's
+    model/adapter sync is refreshed. Other fields saved by the same request
+    (`name`, `model`, `apiKey`, …) remain saved. On a failed reset, `sessionId`
+    is unchanged; when disposal fails, the live handle remains registered. The
+    error is returned to the caller. If the failure happened after the old MCP
+    scope was released, the next message re-mounts the rolled-back MCP
+    configuration.
+- MCP-only changes (the Agent preset is unchanged): after saving, the host
+  calls `reloadEmployeeSession`. The orchestrator releases the employee's MCP
+  scope and live Agent handle while keeping `sessionId`; the next message or
+  `employee.open` resumes the same DSH session and mounts the new MCP
+  configuration. If the employee has no session, only the MCP scope is
+  released and the next message creates the session normally. If the reload
+  fails, `mcpServers` is rolled back to its previous value; other fields saved
+  by the same request remain saved, `sessionId` is unchanged, the
+  model/adapter sync is refreshed, and the error is returned. If the old MCP
+  scope had already been released, the next message re-mounts the rolled-back
+  configuration.
+- If both `agentPreset` and `mcpServers` change, the Agent-preset reset above
+  takes precedence: `sessionId` is cleared and the next message creates a new
+  DSH session that mounts the new MCP configuration.
+- Updates that do not supply a different `agentPreset` or a changed
+  `mcpServers` list are allowed while the employee is busy or still
+  participating in a job, and keep the existing session.
 - `orgPermissions` is validated and normalized to `{ chatVisibility }` (see
   [Organization permissions](#organization-permissions)). An invalid
   `chatVisibility` returns `400 ORG_BAD_CHAT_VISIBILITY`; a non-object value
@@ -227,7 +293,8 @@ Body: `{ "sessionId": "…", "id": "…" }`.
 - Reparents direct reports to the deleted employee's manager, strips the
   employee from group members and the team router, and removes the employee's
   DM chat.
-- Does not delete the employee's DSH session.
+- Releases the employee's MCP scope and DSH session handle. The DSH session
+  itself and the external MCP servers are not deleted.
 - Returns the state envelope.
 
 ### `POST /api/organization.employee.open`
@@ -239,7 +306,10 @@ A newly created session uses the employee's current `agentPreset` and the
 applying DSH permission preset. If resuming the recorded session fails, a fresh
 session id is created and stored on the employee; the old DSH session log is
 left untouched (see [Orchestration summary](#orchestration-summary-host)). The
-browser then opens it with `ctx.uiWorkspace.openSession(sessionId)`.
+browser then opens it with `ctx.uiWorkspace.openSession(sessionId)`. If the
+employee has MCP servers, they are mounted in the Agent scope before this route
+returns; mount failures are logged and do not fail the route (see
+[Employee MCP servers](#employee-mcp-servers)).
 
 ### `POST /api/organization.team.save`
 
@@ -393,6 +463,9 @@ from the workspace registry on each request.
   at initialization when workspace data is available, or lazily on the first
   request that resolves a workspace. It is skipped if the target project file
   already exists. The original `data.json` is left untouched.
+- Employee MCP server configs (including plaintext `env`/`headers`) are stored
+  with the employee records in the project store and returned by state; they
+  are not encrypted. Runtime MCP scopes are not persisted.
 - No route deletes, renames or moves a project. `project.name` is fixed at
   creation; `team.name` is separate.
 - Loaded employee records are normalized in memory (see [State model](#state-model)).
@@ -408,12 +481,14 @@ from the workspace registry on each request.
 - **Employee** (public snapshot): `id`, `name`, `role`, `avatar`, `color`,
   `duties`, `scope`, `reportsTo`, `provider`, `model`, `reasoningEffort`,
   `hasApiKey`, `baseUrl`, `permissionPreset`, `agentPreset`, `orgPermissions`,
-  `sessionId`, `createdAt`, `updatedAt`. The stored record additionally holds
-  `apiKey`, which is never returned. Defaults: provider `deepseek-official`,
-  model `deepseek-flash`, reasoning effort `high`, `baseUrl`
-  `https://api.deepseek.com`, `permissionPreset` `""`, `agentPreset`
-  `standard`, `orgPermissions: { chatVisibility: "all" }`, `sessionId` `null`.
-  There are no `subagentDepth` or `subagentCount` fields.
+  `mcpServers`, `sessionId`, `createdAt`, `updatedAt`. The stored record
+  additionally holds `apiKey`, which is never returned. Defaults: provider
+  `deepseek-official`, model `deepseek-flash`, reasoning effort `high`,
+  `baseUrl` `https://api.deepseek.com`, `permissionPreset` `""`, `agentPreset`
+  `standard`, `orgPermissions: { chatVisibility: "all" }`, `mcpServers: []`,
+  `sessionId: null`. `mcpServers` entries are normalized DSH mcp-client configs;
+  their `env`/`headers` are returned in plaintext (unlike `apiKey`, which is
+  never returned). There are no `subagentDepth` or `subagentCount` fields.
 - **Chat**: `{ id, kind: "group" | "dm", name, description?, memberIds,
   messages, employeeId? (dm), createdAt, updatedAt }`.
 - **Message**: `{ id, role: "user" | "employee" | "system", senderId?,
@@ -430,7 +505,8 @@ from the workspace registry on each request.
   (`emp-backend`), 运营 (`emp-operations`); team name `AI 产品团队`; one group
   `group-main` (`项目协作群`) with all six members; one DM per employee named
   `dm-<employeeId>`. All seeded employees use `agentPreset: "standard"`,
-  `permissionPreset: ""` and `orgPermissions: { chatVisibility: "all" }`.
+  `permissionPreset: ""`, `orgPermissions: { chatVisibility: "all" }` and
+  `mcpServers: []`.
   Default tree:
 
   - 项目经理 (root, router)
@@ -457,6 +533,12 @@ When a project store is loaded, employees are normalized in memory:
   employee already has a non-blank `sessionId` (after trimming), otherwise
   `standard`. An existing `agentPreset` is trimmed.
 - Missing `permissionPreset` becomes `""`.
+- `mcpServers`: a missing or `null` list becomes `[]`; a present list is
+  normalized with `normalizeMcpServers`. If it cannot be normalized (wrong
+  shape, invalid name, unsupported transport, invalid limits, etc.), it is
+  replaced with `[]` so the project still loads; saving the employee validates
+  it again. Valid entries are normalized (defaults, trimming, dropped/blocked
+  keys) as described in [Employee MCP servers](#employee-mcp-servers).
 - Chats and messages are not rewritten; historical `kind: "ack"` messages are
   kept.
 
@@ -464,7 +546,9 @@ When a project store is loaded, employees are normalized in memory:
 
 Employee capabilities — tools, skills, native subagents and context compaction
 — come from a DSH Agent preset selected by `employee.agentPreset`. This is
-independent of the DSH execution permission preset (`permissionPreset`).
+independent of the DSH execution permission preset (`permissionPreset`). MCP
+server configuration is separate per employee and is not part of the Agent
+preset roster; see [Employee MCP servers](#employee-mcp-servers).
 
 - **Default and legacy values**: new employees default to `standard` (DSH's
   native default preset, with the full native tool set: terminal, file/search,
@@ -518,6 +602,90 @@ independent of the DSH execution permission preset (`permissionPreset`).
   colleagues collaborate only through user `@` mentions, `@所有人`, or group
   routing. Native DSH Agent Teams are not used to replace this persistent
   employee organization.
+
+## Employee MCP servers
+
+Each employee can have multiple DSH-native MCP servers in `employee.mcpServers`
+(default `[]`; at most 8). The plugin does not implement MCP itself: it validates
+entries with DSH's `McpClientHost.validate` and mounts them with
+`@deepseek-ai/dsh-mcp-client`, using an Agent-scoped Cordis scope created with
+`@deepseek-ai/dsh-scope`'s `createScope(ctx, agent)`. Both packages are peer
+dependencies (`>=0.4.0-alpha.1 <0.5.0`, aligned with DSH 0.4.x and verified
+against 0.4.0-alpha.1). MCP configuration is independent of Agent presets and
+DSH execution permission presets.
+
+### Configuration
+
+Each entry is one DSH mcp-client server config; `employee.save` documents the
+validation, busy rules, reload behavior and error codes, and [Limits](#limits)
+lists the numeric caps. `serverName` is unique within the employee; different
+employees may use the same name. `transport` is `stdio` or `streamable-http`:
+stdio uses `command`, `args`, `env` and optional `cwd`; HTTP uses `url` and
+`headers`. Other top-level keys are pass-through DSH advanced fields (for
+example `toolLoading`, `startupTimeoutMs`, `toolCallTimeoutMs`,
+`closeTimeoutMs`, `failOnStartupError`, `expandTemplates`, `maxInstructionBytes`,
+`catalogDescriptionMaxLength`, `reconnect`); DSH validates them. `oauth` is not
+supported and is rejected with `400 ORG_BAD_MCP`.
+
+Normalization is performed in `src/mcp-config.js`; the store trims `serverName`,
+`command`, `url`, `cwd` and `env`/`headers` keys and applies the defaults
+`args: []`, `env: {}` and `headers: {}`, omitting a blank `cwd`. Values are
+preserved (the browser's line-based editor trims argument lines and header
+values while preserving env values). Reserved keys belonging to the other
+transport are dropped.
+
+`env` and `headers` are stored and returned in plaintext (see
+[State envelope](#state-envelope)); they are not encrypted or masked. Prefer
+DSH credential templates (`${credential:REF}`) with `expandTemplates: true`
+(requires DSH's credentials service) or non-sensitive values instead of raw
+tokens.
+
+### Scope, tools and isolation
+
+- When the organization plugin creates or resumes an employee Agent (for
+  example organization chat dispatch, `employee.open`, or an employee's next
+  message), `ensureAgent` mounts that employee's MCP servers in the Agent's
+  scope. A live Agent reuses its existing mount; the servers are not mounted
+  twice.
+- MCP tools are named `mcp__<serverName>__<tool>`. MCP instructions and the
+  resource tools provided by DSH mcp-client also live in that Agent scope. Only
+  the employee itself can use them: **native subagents do not inherit MCP
+  tools, instructions or resources**, and other employees and non-employee DSH
+  sessions (including the main DSH session) cannot see them. Different
+  employees may reuse the same `serverName` without collision.
+- Resuming an employee session directly in DSH without going through the
+  organization plugin does not guarantee that MCP is mounted; use the
+  organization panel to open the employee or send a message so the plugin
+  (re)mounts the servers.
+
+### Startup, failure and status
+
+- Multiple servers start in parallel. When `startupTimeoutMs` is not set, the
+  plugin adds a 30000ms per-server startup budget (matching DSH's mcp-manager
+  default); an explicit value is passed through. Mounting is awaited while the
+  Agent is ensured, so the first open/message may wait up to about that budget
+  if a server is slow. Saving configuration does not probe connectivity.
+- Mount failures and per-server activation warnings are logged with
+  `[dsh-organization]` and do not fail the employee turn; tools from failed
+  servers are unavailable and the employee continues with the remaining tools.
+  `failOnStartupError: true` is also caught and logged as a warning. DSH
+  mcp-client handles reconnects.
+- No live MCP connection/startup status is exposed in `state` or the browser;
+  warnings exist only in server logs.
+
+### Lifecycle and release
+
+- MCP is attached during `ensureAgent` after the Agent has been created or
+  resumed. `employee.save` handles MCP-only reloads and preset resets as
+  described in that route.
+- MCP scopes are released on `resetEmployeeSession`, `reloadEmployeeSession`,
+  employee deletion, and plugin disposal. Disposing the Agent handle alone does
+  not release its MCP scope, so the plugin disposes it explicitly; an
+  `agent.ctx.effect` callback is a backstop. External MCP server processes are
+  managed by DSH mcp-client, not by the organization plugin.
+- For tests, `createOrganizationHost` and `createOrganizationOrchestrator`
+  accept an optional `mcpRuntime` (`{ validate, mount }`); production resolves
+  `src/mcp-dsh.js` through a dynamic import.
 
 ## DSH permission presets
 
@@ -589,6 +757,16 @@ permissions and Agent presets.
   old DSH session log in DSH; the old id is not reused. A fresh session applies
   the DSH permission preset at creation. The plugin registers no
   cross-employee delegation tool.
+- **MCP mounting**: after creating or resuming an employee Agent, `ensureAgent`
+  mounts the employee's `mcpServers` in an Agent-scoped Cordis scope through
+  DSH's `McpClientHost` and `createScope(ctx, agent)` (`src/mcp-dsh.js`, loaded
+  by dynamic import). Servers start in parallel with a 30000ms per-server
+  startup budget unless `startupTimeoutMs` is set. Mount failures, per-server
+  warnings and `failOnStartupError: true` are logged as warnings and do not fail
+  the employee turn; failed servers simply have no tools. Scopes are released
+  on reset/reload, employee deletion and plugin disposal; an `agent.ctx.effect`
+  callback is a backstop. Native subagents and other employees do not inherit
+  the scope. See [Employee MCP servers](#employee-mcp-servers).
 - **Employee prompt**: the system prompt names the team, employee, role,
   duties, scope, manager, direct reports and chat visibility. It instructs the
   employee to use the DSH tools (and native subagents, if provided) of its
@@ -598,7 +776,8 @@ permissions and Agent presets.
   do not call `ask_user_question` or other tools that require immediate
   interaction, and put any confirmation-needed information in the final reply;
   unless the task explicitly requires it, do not modify the DSH profile, plugins
-  or global configuration.
+  or global configuration. Configured MCP tools are mounted separately in the
+  same Agent scope (see [Employee MCP servers](#employee-mcp-servers)).
 - **No acknowledgement path**: the orchestrator never generates acknowledgement
   messages, makes no separate confirmation LLM call, and does not await one.
   `dispatch` appends the user message and queues the job; `runJob` runs the
@@ -639,7 +818,8 @@ permissions and Agent presets.
   busy/participation checks: queued job targets, employees assigned to the job
   (workers remain counted through synthesis), and the job's router (including
   while workers run). Such employees cannot be deleted, switched to another
-  Agent preset, or reset until the job finishes.
+  Agent preset, reset, or have MCP servers changed/reloaded until the job
+  finishes.
 - **Images**: user image attachments become `ImageBlock`s in the DM, mention,
   router planning and worker prompts; the router synthesis does not resend
   them because the router's session already holds the images from planning.
@@ -677,8 +857,9 @@ permissions and Agent presets.
   delegation permissions, subagent depth/count limits, and their error
   codes/fields.
 - **Enabled**: DSH native tools, skills, native subagents and context
-  compaction through the employee's selected Agent preset; employees use DSH
-  native subagents for internal parallel assistance.
+  compaction through the employee's selected Agent preset; per-employee
+  DSH-native MCP servers through the native mcp-client; employees use DSH native
+  subagents for internal parallel assistance.
 - **Boundary**: group routing remains the only organization-level dispatch
   layer; native DSH Agent Teams are not used to replace the persistent employee
   organization.
@@ -704,6 +885,41 @@ permissions and Agent presets.
   `employee.sessionId`; the old DSH session log remains in DSH and is not
   reused. The new session starts with an empty DSH context, while prompt
   transcripts still include the organization chat history.
+- **MCP scope and inheritance**: MCP tools, instructions and DSH mcp-client
+  resource tools are mounted in the employee's own Agent scope. Native subagents
+  do not inherit them; other employees and non-employee DSH sessions (including
+  the main DSH session) cannot see them. Different employees may reuse the same
+  `serverName`.
+- **MCP mounting path**: MCP is mounted when the organization plugin creates or
+  resumes an employee Agent (organization chat, `employee.open`, etc.). Resuming
+  an employee session directly in DSH without the organization plugin does not
+  guarantee that MCP is mounted.
+- **MCP startup, failures and status**: saving validates configuration only and
+  does not probe connectivity or create/mount anything. Servers start in
+  parallel; without an explicit `startupTimeoutMs`, the plugin supplies a
+  30000ms per-server startup budget, so the first open/message (including after
+  an MCP reload) may wait up to about that. Per-server failures, startup
+  failures under `failOnStartupError: true`, and overall mount failures
+  (including runtime import failure) are logged as warnings; the employee
+  continues and tools from failed servers are unavailable. DSH mcp-client
+  handles reconnects. No live MCP connection/startup status is exposed in
+  `state` or the browser; `toolLoading: "on-demand"` requires the model to load
+  tools explicitly.
+- **MCP credentials and OAuth**: `oauth` is unsupported; the browser rejects it
+  in the advanced editor and the server rejects it with `400 ORG_BAD_MCP`.
+  `env` and `headers` are stored in plaintext in the project store and returned
+  in `state` (including to the authorized organization frontend); they are not
+  encrypted or masked. Prefer `${credential:REF}` with `expandTemplates: true`
+  (DSH credentials service) or non-sensitive values.
+- **MCP dependencies and versions**: `@deepseek-ai/dsh-mcp-client` and
+  `@deepseek-ai/dsh-scope` are peer dependencies (`>=0.4.0-alpha.1 <0.5.0`,
+  aligned with DSH 0.4.x and verified against 0.4.0-alpha.1). If the runtime
+  cannot be loaded, saving a non-empty MCP list returns
+  `503 ORG_MCP_UNAVAILABLE`; mount-time unavailability is logged only.
+- **MCP hot reload**: `src/mcp-dsh.js` is imported dynamically. If only that file
+  changes, a plugin hot reload may keep using the old module; reload or restart
+  DSH, or also change a statically imported file (for example `index.js` or
+  `src/orchestrator.js`).
 
 ## Job statuses and error codes
 
@@ -727,6 +943,7 @@ The HTTP error body always contains `{ "ok": false, "error": "message" }`; the
 | `ORG_BROKEN_AGENT_PRESET` | 400 | The roster entry is marked `broken`; the message includes DSH's diagnostic text. |
 | `ORG_BAD_PERMISSION_PRESET` | 400 | A non-empty DSH permission preset is not in `permissionCatalog.options` (when that list is non-empty). |
 | `ORG_BAD_CHAT_VISIBILITY` | 400 | Invalid `orgPermissions.chatVisibility`. |
+| `ORG_BAD_MCP` | 400 | Malformed or invalid `mcpServers` (structure, limits, blocked fields, `oauth`, or DSH `mcp-client` schema/policy validation). |
 | `ORG_BAD_IMAGE` | 400 | The image list/entry is invalid or `admitPromptContent` rejects an image. |
 | `ORG_BAD_ATTACHMENT` | 400 | Stored attachment references are malformed or a message exceeds 20 image references. |
 | `ORG_BAD_BASE_URL` | 400 | Base URL is unparsable or is not http/https. |
@@ -745,10 +962,11 @@ The HTTP error body always contains `{ "ok": false, "error": "message" }`; the
 | `ORG_PROJECT_NOT_FOUND` | 404 | Project-manager update on an unknown project (internal; routes normally return `ORG_PROJECT_REQUIRED`). |
 | `ORG_SESSION_UNBOUND` | 409 | The session is not attached to any DSH workspace. |
 | `ORG_PROJECT_REQUIRED` | 409 | The workspace has no organization project yet. |
-| `ORG_EMPLOYEE_BUSY` | 409 | Deleting, resetting or switching the Agent preset of a busy employee or one still participating in a queued/running job (definitions in `employee.save`); also raised by the orchestrator when an employee is already active in the same job. |
+| `ORG_EMPLOYEE_BUSY` | 409 | Deleting, resetting, switching the Agent preset, or changing MCP servers of a busy employee or one still participating in a queued/running job (definitions in `employee.save`); also raised when an employee is already active in the same job. |
 | `ORG_ID_FAILED` | 500 | Employee/group id generation exhausted its retries (internal). |
 | `ORG_EMPTY_REPLY` | 502 | An employee turn produced no text reply. |
 | `ORG_IMAGES_UNAVAILABLE` | 503 | Image upload/read was requested without a usable DSH attachment service. |
+| `ORG_MCP_UNAVAILABLE` | 503 | A non-empty MCP list was saved while the DSH MCP runtime could not be loaded; mount-time unavailability is logged and does not fail employee turns. |
 | `ORG_TASK_TIMEOUT` | 504 | The watchdog aborted an employee turn after the configured timeout. |
 
 Delegation-related error codes and limits were removed with the delegation
@@ -768,6 +986,19 @@ characters), worker results included in synthesis at 3000 characters, and
 error text at 1000 characters. The browser limits one message to 8 images of
 at most 10 MB each and 20 MB in total; the DSH attachment service enforces its
 own image limits. The task watchdog defaults to 10 minutes.
+
+MCP server limits live in `src/mcp-config.js` (`MCP_LIMITS`): at most 8 servers
+per employee; `serverName` 1–32 characters matching `[A-Za-z0-9_-]` and unique
+per employee; stdio `command` 2000, `args` up to 128 entries of 4000 characters
+each, `cwd` 2000; `env` up to 128 entries with key 200 and value 8000
+characters; HTTP `url` 2000 and `headers` up to 128 entries with key 200 and
+value 8000 characters; advanced-field JSON up to 32768 UTF-8 bytes per server.
+`oauth` is unsupported (rejected by the browser editor and by the server);
+`__proto__`, `prototype` and `constructor` are rejected. When
+`startupTimeoutMs` is not set, `src/mcp-dsh.js` supplies a 30000ms per-server
+startup budget (servers start in parallel). The browser and server both enforce
+the 32768-byte UTF-8 limit for advanced JSON. These caps are in addition to DSH
+mcp-client schema/policy validation.
 
 ## Browser contract
 
@@ -801,12 +1032,14 @@ own image limits. The task watchdog defaults to 10 minutes.
   - **团队**: team card showing the bound workspace title/path and project
     name, team name, router employee, project default DSH execution permission
     select, and description; organization tree with employee cards showing the
-    Agent preset, DSH permission, chat visibility, model, manager and API Key
-    configured badge, plus open session, edit and delete; and `添加员工`. The
+    Agent preset, DSH permission, MCP count chip, chat visibility, model,
+    manager and API Key configured badge, plus open session, edit and delete;
+    and `添加员工`. The
     employee form covers identity (name, role, avatar, color), duties, scope,
     reports-to (`<select>` excluding self and descendants), the Agent preset
-    select, provider/model/reasoning/base URL/API Key (blank keeps the existing
-    key, `已配置` state, explicit clear), the initial DSH permission select
+    select, the MCP tool connection section (details below),
+    provider/model/reasoning/base URL/API Key (blank keeps the existing key,
+    `已配置` state, explicit clear), the initial DSH permission select
     (blank inherits the project default), and `群聊可见范围`. The Agent preset
     select is required, is populated from the top-level `agentPresets` array,
     and shows `name（id） — description` (descriptions in options are truncated
@@ -818,11 +1051,71 @@ own image limits. The task watchdog defaults to 10 minutes.
     falls back to `standard`, `organization-employee` and the current value (if
     any) and notes that no roster was read. Client-side validation requires a
     non-empty preset and, when the roster is non-empty, an existing non-broken
-    entry; the form always submits `employee.agentPreset`. The form warns that
+    entry; the form always submits `employee.agentPreset` and
+    `employee.mcpServers`. The form warns that
     changing the preset for an employee with an existing session starts a new
     employee session while the old DSH session and organization chat history
     remain. Delegation range, custom delegation target checklist and subagent
     depth/count controls are removed.
+- **MCP tool connections (employee form and card)**:
+  - The employee form contains an `MCP 工具连接` section between
+    `Agent 预设（工具与能力定义）` and `组织权限`. Its note says no MCP server
+    is connected by default, each item is one server (max 8), MCP tools,
+    instructions and resources are mounted in the employee's Agent scope and
+    only that employee can use them (native subagents do not inherit), tool
+    names look like `mcp__<名称>__<工具>`, `env`/`headers` are stored and echoed
+    in plaintext to authorized organization users, and secrets should use DSH
+    credential templates `${credential:REF}` with `"expandTemplates": true` or
+    non-sensitive values. The empty state reads
+    `尚未配置 MCP 服务器；默认不连接任何 MCP 工具。`; the footer reads
+    `已配置 X / 8 个` (adding `（已达上限）` at 8, where `添加 MCP 服务器` is
+    disabled).
+  - Each server is a compact card (title `MCP 服务器 N`, a
+    `mcp__<名称>__<工具>` prefix preview when `serverName` is present, and a
+    delete button). Fields: `serverName` (required; pattern and per-employee
+    uniqueness; the hint notes different employees may reuse a name),
+    `transport` (`stdio（本地进程）` / `streamable-http（远程 HTTP）`), stdio
+    `command` (required), `cwd` (optional), `args` (one per line, trimmed,
+    empty lines ignored) and `env` (one `KEY=VALUE` per line, split at the
+    first `=`, key trimmed, value preserved); HTTP `URL` (required http/https)
+    and `headers` (one `Name: Value` per line, split at the first `:`, key and
+    value trimmed); and `高级配置（JSON，可选）`. Editing serializes
+    non-reserved advanced fields into the JSON editor with two-space
+    indentation and saving passes them through. The advanced editor rejects
+    reserved fields (`serverName`, `transport`, `command`, `args`, `env`,
+    `cwd`, `url`, `headers`), blocked keys (`__proto__`, `prototype`,
+    `constructor`), an `oauth` field (directing users to headers/env or
+    `${credential:REF}` with `expandTemplates`), invalid/non-object JSON and
+    over-long input; its hint lists DSH fields (`toolLoading`,
+    `startupTimeoutMs`, `failOnStartupError`, `toolCallTimeoutMs`, `reconnect`,
+    `expandTemplates`, …) and defers to server-side DSH validation; OAuth is
+    not advertised, and the server also rejects `oauth` with
+    `400 ORG_BAD_MCP`. Client validation covers the server count, name
+    format/uniqueness, required command/URL, URL scheme, argument and env/header
+    line formats and limits, `cwd`/`URL`/`command` lengths, and the advanced
+    JSON; errors aggregate under `请修正以下 MCP 配置：` and block submit, so an
+    invalid list is neither submitted nor silently dropped. Both the client and
+    the server enforce the advanced JSON limit as 32768 UTF-8 bytes per server.
+  - The payload always includes `mcpServers`, converted to the wire shape:
+    stdio sends `serverName`, `transport`, `command`, `args`, `env`, optional
+    `cwd` and advanced fields; HTTP sends `serverName`, `transport`, `url`,
+    `headers` and advanced fields. State without `mcpServers` edits as an empty
+    list. Change detection compares the normalized configs ignoring object key
+    order (matching the backend fingerprint), so reordering nested keys alone
+    does not show the reload warning. When editing an employee with an existing
+    `sessionId` and a valid changed MCP list, the form shows
+    `保存后会重新加载该员工的 MCP 连接（保留 DSH 会话上下文；员工忙碌时需等待任务结束）`;
+    if the Agent preset is also changed it adds
+    `同时切换 Agent 预设时，将改为开启新的员工会话（旧 DSH 会话仍保留）。`.
+    The client does not pre-check busy state; backend errors (`409
+    ORG_EMPLOYEE_BUSY`, `400 ORG_BAD_MCP`, `503 ORG_MCP_UNAVAILABLE`) are shown
+    in the modal's form error. Client validation is a convenience; the server
+    revalidates.
+  - Employee cards show an `MCP：N 个` chip, or `MCP：未配置` when empty; the
+    chip title lists the `serverName`s (or `未配置 MCP 服务器`) and notes that
+    only that employee can use them and native subagents do not inherit. The
+    card shows only the count and server names — not `env`, `headers`, URL or
+    advanced fields — and there is no real-time connection status in the UI.
 - When the workspace has no project, the panel shows an onboarding card
   asking for the team name (default `AI 产品团队`) and calling
   `project.create` with `{ sessionId, teamName }`; it lists the six seeded

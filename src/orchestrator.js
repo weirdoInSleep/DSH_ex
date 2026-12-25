@@ -83,6 +83,7 @@ export function createOrganizationOrchestrator({
   getProject = () => null,
   logger = console,
   taskTimeoutMs = DEFAULT_TASK_TIMEOUT_MS,
+  mcpRuntime = null,
 }) {
   if (!isNonEmptyString(projectId)) throw new Error('organization orchestrator requires projectId')
   if (!isNonEmptyString(workspacePath)) throw new Error('organization orchestrator requires workspacePath')
@@ -90,6 +91,10 @@ export function createOrganizationOrchestrator({
   const ensureInFlight = new Map()
   /** @type {Map<string, any>} */
   const handles = new Map()
+  /** @type {Map<string, {agent: any, handle: any}>} */
+  const mcpAttachments = new Map()
+  /** @type {Map<string, Promise<void>>} */
+  const mcpAttachInFlight = new Map()
   /** @type {Map<string, Promise<unknown>>} */
   const employeeQueues = new Map()
   /** @type {Map<string, object>} */
@@ -105,6 +110,7 @@ export function createOrganizationOrchestrator({
   let adapterHandle
   let disposed = false
   let jobSequence = 0
+  let mcpRuntimePromise
   const timeoutMs = Number.isFinite(taskTimeoutMs) && taskTimeoutMs > 0 ? taskTimeoutMs : 0
 
   const adapter = createOrgAdapter({
@@ -118,6 +124,89 @@ export function createOrganizationOrchestrator({
   function log(level, ...args) {
     const fn = logger && typeof logger[level] === 'function' ? logger[level] : undefined
     if (fn) fn.call(logger, '[dsh-organization]', ...args)
+  }
+
+  async function resolveMcpRuntime() {
+    if (mcpRuntime) return mcpRuntime
+    if (!mcpRuntimePromise) {
+      mcpRuntimePromise = import('./mcp-dsh.js')
+        .then((module) => module.default ?? module)
+        .catch((error) => {
+          mcpRuntimePromise = undefined
+          throw new OrgError(`当前环境无法加载 DSH MCP 客户端：${errorMessage(error)}`, 503, 'ORG_MCP_UNAVAILABLE')
+        })
+    }
+    return mcpRuntimePromise
+  }
+
+  async function validateMcpServers(configs) {
+    if (!Array.isArray(configs) || configs.length === 0) return
+    const runtime = await resolveMcpRuntime()
+    if (!runtime || typeof runtime.validate !== 'function') return
+    try {
+      await runtime.validate(configs)
+    } catch (error) {
+      if (error instanceof OrgError) throw error
+      throw new OrgError(`MCP 配置无效：${errorMessage(error)}`, 400, 'ORG_BAD_MCP')
+    }
+  }
+
+  async function disposeEmployeeMcp(employeeId) {
+    const pending = mcpAttachInFlight.get(employeeId)
+    if (pending) await pending.catch(() => {})
+    const attachment = mcpAttachments.get(employeeId)
+    if (!attachment) return
+    mcpAttachments.delete(employeeId)
+    try {
+      await attachment.handle?.dispose?.()
+    } catch (error) {
+      log('warn', `释放员工 MCP 连接失败：${errorMessage(error)}`)
+    }
+  }
+
+  async function ensureEmployeeMcp(employeeId, agent) {
+    const employee = store.getEmployee(employeeId)
+    if (!employee) return
+    const servers = Array.isArray(employee.mcpServers) ? employee.mcpServers : []
+    const existing = mcpAttachments.get(employeeId)
+    if (existing?.agent === agent) {
+      if (servers.length === 0) await disposeEmployeeMcp(employeeId)
+      return
+    }
+    if (existing) await disposeEmployeeMcp(employeeId)
+    if (servers.length === 0) return
+    const inFlight = mcpAttachInFlight.get(employeeId)
+    if (inFlight) {
+      await inFlight.catch(() => {})
+      return
+    }
+    const task = (async () => {
+      const runtime = await resolveMcpRuntime()
+      if (!runtime || typeof runtime.mount !== 'function') {
+        throw new OrgError('当前环境缺少 DSH MCP 客户端挂载能力。', 503, 'ORG_MCP_UNAVAILABLE')
+      }
+      const handle = await runtime.mount({ ctx, agent, servers })
+      if (disposed) {
+        try {
+          await handle?.dispose?.()
+        } catch {
+          // The plugin is unloading; best-effort cleanup is enough.
+        }
+        return
+      }
+      mcpAttachments.set(employeeId, { agent, handle })
+      for (const item of Array.isArray(handle?.warnings) ? handle.warnings : []) {
+        log('warn', `员工 ${employee.name} 的 MCP 服务器「${item.serverName}」初始化失败：${item.error}`)
+      }
+    })()
+    mcpAttachInFlight.set(employeeId, task)
+    try {
+      await task
+    } catch (error) {
+      log('warn', `初始化员工 ${employee.name} 的 MCP 失败：${errorMessage(error)}`)
+    } finally {
+      mcpAttachInFlight.delete(employeeId)
+    }
   }
 
   function modelSelectionFor(employee) {
@@ -342,16 +431,24 @@ export function createOrganizationOrchestrator({
     const employee = store.getEmployee(employeeId)
     if (!employee) throw new OrgError('员工不存在', 404, 'ORG_NOT_FOUND')
     if (employee.sessionId && handles.has(employee.sessionId)) {
-      return handles.get(employee.sessionId).agent
+      const agent = handles.get(employee.sessionId).agent
+      await ensureEmployeeMcp(employeeId, agent)
+      return agent
     }
     const inFlight = ensureInFlight.get(employeeId)
-    if (inFlight) return (await inFlight).agent
+    if (inFlight) {
+      const result = await inFlight
+      await ensureEmployeeMcp(employeeId, result.agent)
+      return result.agent
+    }
 
     const task = (async () => {
       const latest = store.getEmployee(employeeId)
       if (!latest) throw new OrgError('员工不存在', 404, 'ORG_NOT_FOUND')
       const workspacePath = await resolveWorkspacePath()
-      return createOrResumeAgent(latest, workspacePath)
+      const result = await createOrResumeAgent(latest, workspacePath)
+      await ensureEmployeeMcp(employeeId, result.agent)
+      return result
     })()
     ensureInFlight.set(employeeId, task)
     try {
@@ -1111,6 +1208,7 @@ export function createOrganizationOrchestrator({
   }
 
   async function employeeDeleted(employeeId, sessionId) {
+    await disposeEmployeeMcp(employeeId)
     if (isNonEmptyString(sessionId)) {
       const handle = handles.get(sessionId)
       handles.delete(sessionId)
@@ -1135,9 +1233,27 @@ export function createOrganizationOrchestrator({
     if (isEmployeeBusy(employeeId) || employeeInActiveJob(employeeId)) {
       throw new OrgError('该员工正在执行任务，请等待任务结束后再切换 Agent 预设。', 409, 'ORG_EMPLOYEE_BUSY')
     }
+    await disposeEmployeeMcp(employeeId)
     if (!isNonEmptyString(employee.sessionId)) return
     await disposeEmployeeHandle(employee.sessionId)
     store.setSessionId(employeeId, null)
+  }
+
+  /**
+   * Drop the employee's live agent and MCP scope while keeping the DSH
+   * session id, so the next message resumes the same session with the current
+   * MCP configuration.
+   */
+  async function reloadEmployeeSession(employeeId) {
+    const employee = store.getEmployee(employeeId)
+    if (!employee) throw new OrgError('员工不存在', 404, 'ORG_NOT_FOUND')
+    if (isEmployeeBusy(employeeId) || employeeInActiveJob(employeeId)) {
+      throw new OrgError('该员工正在执行任务，请等待任务结束后再修改 MCP 配置。', 409, 'ORG_EMPLOYEE_BUSY')
+    }
+    await disposeEmployeeMcp(employeeId)
+    if (isNonEmptyString(employee.sessionId)) {
+      await disposeEmployeeHandle(employee.sessionId)
+    }
   }
 
   async function disposeEmployeeHandle(sessionId) {
@@ -1180,6 +1296,10 @@ export function createOrganizationOrchestrator({
       }
       adapterHandle = undefined
     }
+    await Promise.allSettled([...mcpAttachInFlight.values()])
+    for (const employeeId of [...mcpAttachments.keys()]) {
+      await disposeEmployeeMcp(employeeId)
+    }
     const live = [...handles.values()]
     handles.clear()
     await Promise.allSettled(live.map(async (handle) => {
@@ -1199,9 +1319,11 @@ export function createOrganizationOrchestrator({
     openEmployee,
     isEmployeeBusy,
     employeeInActiveJob,
+    validateMcpServers,
     employeeSaved,
     employeeDeleted,
     resetEmployeeSession,
+    reloadEmployeeSession,
     syncAll,
     dispose,
   }

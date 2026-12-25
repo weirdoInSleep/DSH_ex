@@ -4,12 +4,13 @@
 中管理工作群聊、汇报架构、员工职责、模型与权限，并让每个 AI 员工拥有自己的
 真实 DSH 会话。
 
-组织以**项目**为单位隔离：一个项目绑定一个 DSH 工作区，团队、员工、群聊和
-API Key 都保存在该项目的独立数据中。
+组织以**项目**为单位隔离：一个项目绑定一个 DSH 工作区，团队、员工、群聊、
+MCP 配置和 API Key 都保存在该项目的独立数据中。
 
-员工使用的工具、技能、原生子代理与上下文压缩由 **DSH Agent 预设**提供；插件
-保留组织层（项目、员工、汇报关系、群聊/私信、群聊路由、图片、权限与自定义
-API Key 适配器），不再内置即时确认、跨员工派活工具或组织委派权限。
+员工通过 **DSH Agent 预设**获得工具、技能、原生子代理与上下文压缩；MCP 工具
+连接复用 DSH 原生 MCP 客户端并按员工 Agent 作用域挂载。插件保留组织层
+（项目、员工、汇报关系、群聊/私信、群聊路由、图片、权限与自定义 API Key
+适配器），不再内置即时确认、跨员工派活工具或组织委派权限。
 
 ## 界面
 
@@ -24,7 +25,7 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
 - **AI 员工**：创建项目时自动生成 6 名默认角色员工（项目经理、产品经理、
   UI 设计师、前端开发、后端开发、运营），可继续新增、编辑或删除。
 - **员工配置**：每名员工可配置姓名、角色、头像、颜色、职责、工作范围、汇报
-  对象、DSH Agent 预设、模型、推理强度、Base URL 和独立 API Key。
+  对象、DSH Agent 预设、MCP 服务器、模型、推理强度、Base URL 和独立 API Key。
 - **Agent 预设与原生能力**：每名员工通过 `agentPreset` 选择 DSH Agent 预设。
   新员工默认 `standard`，即 DSH 原生默认预设，提供完整原生工具集（终端、文件、
   搜索、技能、Web、原生子代理、上下文压缩等）。`GET /api/organization.state`
@@ -32,6 +33,12 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
   预设定义由 DSH 管理：可在 DSH 中用 Creator 模式创建或自定义预设，再回到
   员工表单选择；DSH Web 的预设配置查看器是只读的，插件不内置预设 YAML
   编辑器。
+- **MCP 工具连接**：每名员工可配置最多 8 个 DSH 原生 MCP 服务器（默认空），
+  支持 `stdio` 与 `streamable-http`，并可使用 DSH mcp-client 高级字段。MCP
+  服务器按员工 Agent 作用域挂载，工具名形如
+  `mcp__<serverName>__<tool>`，仅该员工本人可用（原生子代理不继承；其他员工
+  和主 DSH 会话不可见）。保存时只做配置校验，首次打开按默认 30 秒启动预算
+  并行启动；连接失败只记录 warning，不阻断员工。
 - **汇报架构**：用 `reportsTo` 形成树形汇报关系，界面阻止选择自己或下属，
   保存时校验循环和无效引用。
 - **工作群聊**：默认「项目协作群」和每位员工的私信；支持新建/编辑/删除群聊、
@@ -68,8 +75,9 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
 - **旧数据兼容**：加载旧项目数据时，`orgPermissions` 仅保留 `chatVisibility`，
   `delegation`、`delegateTo`、`subagentDepth`、`subagentCount` 等废弃字段被清理；
   缺少 `agentPreset` 的员工按是否存在非空（去空白）的既有 `sessionId` 迁移为
-  `organization-employee` 或 `standard`。旧版本留下的 `kind: "ack"` 消息保留在
-  数据中，但在聊天时间线、会话预览和后续提示词上下文中隐藏。
+  `organization-employee` 或 `standard`；缺失或无效的 `mcpServers` 归一化为
+  `[]`。旧版本留下的 `kind: "ack"` 消息保留在数据中，但在聊天时间线、会话预览
+  和后续提示词上下文中隐藏。
 
 ## 安装（DSH Web）
 
@@ -97,9 +105,16 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
    在 DSH GUI 的插件管理中也可以直接安装本地目录 bundle。
 4. 刷新网页，进入具体工作区中的会话，点击页头右侧的「组织」。
 
-无需修改 DSH 源码，也不依赖私有 DSH 包。bundle 的 `cordis.patch.yml` 会声明
-`organization-employee` 兼容预设；它镜像 DSH `standard` 的完整原生工具集，只用于
-兼容旧员工会话。新员工默认使用 DSH 原生 `standard` 预设。
+无需修改 DSH 源码。MCP 能力复用 DSH 安装自带的原生包：插件在 `package.json`
+中将 `@deepseek-ai/dsh-mcp-client` 与 `@deepseek-ai/dsh-scope` 声明为
+peerDependencies（`>=0.4.0-alpha.1 <0.5.0`，与当前 DSH 0.4.0-alpha.1 对齐，已在
+该版本验证）。在 profile 内安装时可直接从 DSH 安装解析这些包；若以 linked
+checkout 方式安装，请保留/提供对应的 peer（或 dev）依赖。缺少它们时，保存非空
+MCP 配置会返回 `503 ORG_MCP_UNAVAILABLE`，运行期 MCP 挂载失败只记录 warning。
+
+bundle 的 `cordis.patch.yml` 会声明 `organization-employee` 兼容预设；它镜像
+DSH `standard` 的完整原生工具集，只用于兼容旧员工会话。新员工默认使用 DSH
+原生 `standard` 预设。
 
 ## 使用
 
@@ -149,19 +164,24 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
 - 组织任务在后台执行：员工提示词要求不要进入计划模式、不要调用
   `ask_user_question` 等需要即时交互的工具，需用户确认的信息写入最终回复；
   除非任务明确要求，不要修改 DSH profile、插件或全局配置。
+- 员工配置了 MCP 服务器时，经组织面板打开会话或派发任务会为其挂载 MCP 工具；
+  工具仅该员工本人可用（原生子代理不继承），首次挂载可能等待服务器启动，详见
+  「MCP 工具连接」。
 
 ### 3. 团队
 
 - 「团队」页可配置团队名称、描述、路由员工和**项目默认 DSH 执行权限**。
 - 组织树展示汇报关系、员工卡片与权限摘要；员工卡片显示 Agent 预设、DSH 权限、
-  群聊可见范围、模型、汇报对象以及 API Key 是否已配置。可添加员工、编辑员工、
-  删除员工，或点击「打开会话」跳转到该员工的 DSH 会话。
+  **MCP 数量**、群聊可见范围、模型、汇报对象以及 API Key 是否已配置。可添加
+  员工、编辑员工、删除员工，或点击「打开会话」跳转到该员工的 DSH 会话。
 - 员工编辑表单包含姓名、角色、头像、颜色、职责、工作范围、汇报对象、
-  **Agent 预设**、模型、推理强度、Base URL、API Key、初始 DSH 执行权限
-  （新会话）和**群聊可见范围**。
+  **Agent 预设**、**MCP 工具连接**、模型、推理强度、Base URL、API Key、初始
+  DSH 执行权限（新会话）和**群聊可见范围**。
 - 已有 DSH 会话的员工切换 Agent 预设时，界面会提示保存后将开启新的员工会话；
-  旧 DSH 会话仍保留，组织聊天记录不受影响。员工忙碌（执行任务、会话活跃、正在
-  创建或恢复会话，或仍参与排队/运行中的任务）时切换会被拒绝。
+  旧 DSH 会话仍保留，组织聊天记录不受影响。仅修改 MCP 配置时，界面提示保存后
+  将重新加载 MCP 连接并保留 DSH 会话上下文。员工忙碌（执行任务、会话活跃、
+  正在创建或恢复会话，或仍参与排队/运行中的任务）时切换预设或修改 MCP 配置
+  会被拒绝。
 - Agent 预设的定义由 DSH 管理：可在 DSH 中用 Creator 模式创建或自定义预设，
   再回到员工表单选择；DSH Web 的预设配置查看器是只读的，插件不提供预设
   YAML 编辑器。
@@ -196,6 +216,55 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
   协助使用所选预设提供的 DSH 原生子代理。当前没有用 DSH 原生 Agent Teams
   替换持久员工组织。
 
+### 5. MCP 工具连接
+
+- 「团队」页的员工表单中，**MCP 工具连接**位于「Agent 预设（工具与能力定义）」
+  之后、「组织权限」之前。每名员工默认不连接任何 MCP 服务器，可为该员工添加
+  多个 DSH 原生 MCP 服务器，最多 8 个；每项对应一个 server，配置格式与 DSH 的
+  `@deepseek-ai/dsh-mcp-client` 一致，与 Agent 预设、DSH 权限预设分开保存。
+- 每个服务器可选择 `stdio`（本地进程）或 `streamable-http`（远程 HTTP）：
+  - `serverName` 必填，只允许字母、数字、下划线和连字符（1–32 字符），同一员工
+    内唯一；不同员工可以使用相同名称。
+  - `stdio`：`command` 必填，可选 `args`（每行一个参数）、`env`（每行
+    `KEY=VALUE`，按首个 `=` 拆分，key 去空白、value 原样保留）、`cwd`。
+  - `streamable-http`：`url` 必填（http/https），可选 `headers`（每行
+    `Name: Value`，按首个冒号拆分，名称和值去空白）。
+  - 「高级配置（JSON，可选）」填写上述保留字段之外的 DSH mcp-client 字段（如
+    `toolLoading`、`startupTimeoutMs`、`failOnStartupError`、`toolCallTimeoutMs`、
+    `reconnect`、`expandTemplates` 等，具体以 DSH 校验为准）；不能包含保留
+    字段，也不能包含 `__proto__`、`prototype`、`constructor`。
+- 工具与作用域：MCP 服务器按**员工 Agent 作用域**挂载，工具名形如
+  `mcp__<serverName>__<tool>`，MCP instructions 与 DSH mcp-client 的资源工具
+  也在该作用域生效。**仅该员工本人可以使用；原生子代理不会继承 MCP 工具、
+  instructions 与 resources；其他员工和主 DSH 会话看不到该作用域内的工具、
+  instructions 与资源。**
+- 保存与挂载：保存员工时只校验配置（先纯结构校验，再由真实 DSH mcp-client
+  校验；不探测服务器连通性），不会创建会话或建立连接。MCP 在组织插件创建或
+  恢复该员工 Agent 时挂载（组织面板聊天、`employee.open` 等）；若直接通过 DSH
+  恢复员工会话、不经过组织插件，不保证 MCP 已挂载，请在组织面板打开或发送
+  消息。多个 server 并行启动；未显式配置 `startupTimeoutMs` 时默认启动预算为
+  30000ms，因此首次打开员工可能等待约 30 秒。
+- 启动失败：单个 server 连接/激活失败时记录 `[dsh-organization]` warning，员工
+  继续运行，失败 server 的工具不可用；`failOnStartupError: true` 也被捕获为
+  warning，不会让员工会话失败；后续重连由 DSH mcp-client 处理。状态接口和界面
+  不提供实时连接状态。
+- 保存与重载：仅修改 MCP 配置（且已有会话）时，保存后后端释放该员工的 live
+  agent 与 MCP scope，但**保留 `sessionId`**；下一条消息或打开会话恢复同一
+  DSH 会话并挂载新 MCP，不新开会话。若同时修改 Agent 预设，则按预设切换逻辑
+  清空 `sessionId`、开启新的员工会话（旧 DSH 会话仍保留）。MCP 变化或切换预设
+  时员工忙碌/参与排队运行任务会返回 `409 ORG_EMPLOYEE_BUSY`。校验失败返回
+  `400 ORG_BAD_MCP`，保存校验时 DSH MCP 运行时不可用返回
+  `503 ORG_MCP_UNAVAILABLE`；
+  重载失败回滚 `mcpServers`，预设重置失败同时回滚 preset 与 `mcpServers`（其他
+  字段保留）。
+- 密钥与认证：`oauth` 暂不支持；表单高级配置会拦截 `oauth` 并提示，服务端也会
+  以 `400 ORG_BAD_MCP` 拒绝。需要认证时使用 headers/env，或使用 DSH credential
+  模板 `${credential:REF}` 并在高级配置中设置 `"expandTemplates": true`
+  （依赖 DSH credentials 服务）。
+  **`env` 与 `headers` 会以明文保存在项目数据文件，并随 `state` 回显给已授权的
+  组织前端（不加密、不做掩码；编辑表单可读回，员工卡片只显示数量和
+  serverName）。** 如包含密钥，请优先使用 credential 模板或仅保存非敏感配置。
+
 ## 权限模型
 
 ### DSH 权限预设（执行/审批权限）
@@ -211,7 +280,8 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
   当时的项目默认/员工权限预设初始化。
 - 员工预设留空且项目默认也为空时，新会话不做额外设置，沿用 DSH 会话自身默认。
 - 本节的 DSH 权限预设控制执行/审批权限；员工的工具、技能、原生子代理与上下文
-  压缩由 **Agent 预设**决定，两者相互独立（见「Agent 预设与旧会话兼容」）。
+  压缩由 **Agent 预设**决定（MCP 工具另由员工 MCP 配置挂载），两者相互独立
+  （见「Agent 预设与旧会话兼容」）。
 
 ### 群聊可见范围（组织权限）
 
@@ -235,6 +305,9 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
   指定可派活员工或子代理深度/数量限制。
 - 汇报关系用于组织树展示、路由员工回退与员工提示词上下文，不再作为 AI 之间的
   派发权限。
+- MCP 工具连接独立于上述权限：MCP 服务器按员工配置，经 DSH 原生 mcp-client
+  挂载到员工本人 Agent 作用域（原生子代理不继承），不改变群聊准入或 DSH 执行
+  权限预设。
 
 ## 项目隔离与持久化
 
@@ -243,8 +316,12 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
   1. 通过 DSH 工作区注册表查找包含该会话的工作区；
   2. 未登记时用会话当前 `cwd` 按路径匹配工作区；
   3. 仍无法解析则返回 409（会话不属于任何工作区），需要先在工作区内打开会话。
-- 每个项目的团队、员工、群聊（含消息）和 API Key 独立存放，互不可见。状态接口
-  只返回 `hasApiKey`，密钥不会回显。
+- 每个项目的团队、员工、群聊（含消息）、MCP 配置和 API Key 独立存放，互不可见。
+  状态接口只返回 `hasApiKey`，API Key 不会回显；但 MCP 的 `env`/`headers` 会以
+  明文随 `state` 回显给已授权的组织前端（见「MCP 工具连接」）。
+- 员工 MCP 服务器配置随员工记录保存在项目数据文件中，`env`/`headers` 为明文
+  （文件权限 600，但不加密）；MCP 连接作用域只存在于运行时，插件卸载、员工
+  删除、会话重置或 MCP 配置重载时释放。
 - 目录位置（按优先级）：`DSH_PROFILE_DIR`；否则
   `DSH_HOME/profiles/<DSH_PROFILE 或 web>`；否则
   `~/.dsh/profiles/<DSH_PROFILE 或 web>`。本机 Web profile 为
@@ -254,12 +331,15 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
 - 旧数据加载时会归一化：`orgPermissions` 仅保留 `chatVisibility`（无效值回退
   `all`），`delegation`、`delegateTo`、`subagentDepth`、`subagentCount` 被清理；
   缺少 `agentPreset` 的员工按是否存在非空（去空白）的既有 `sessionId` 迁移为
-  `organization-employee` 或 `standard`。旧 `kind: "ack"` 消息不会删除，只在
-  界面与提示词上下文中隐藏。
+  `organization-employee` 或 `standard`；`mcpServers` 缺失或无法通过结构校验时
+  归一化为 `[]`，有效配置会按 MCP 规则归一化。旧 `kind: "ack"` 消息不会删除，
+  只在界面与提示词上下文中隐藏。
 - 编辑员工时，API Key 留空表示保持原 Key，输入新值覆盖，`""` 清除；员工
   `sessionId` 指向真实的 DSH 会话；恢复失败时会创建新的 DSH 会话并更新
-  `sessionId`（不复用旧 id），旧 DSH 会话日志保留在 DSH 中。删除员工或切换
-  Agent 预设都不会自动删除对应的 DSH 会话。
+  `sessionId`（不复用旧 id），旧 DSH 会话日志保留在 DSH 中。仅 MCP 配置变化时
+  保留 `sessionId`（下一条消息恢复同一会话并挂载新 MCP）；切换 Agent 预设会
+  清空 `sessionId` 并开启新会话。删除员工、切换预设或 MCP 重载都不会自动删除
+  DSH 会话；删除员工会释放其 MCP 连接作用域。
 - 所有写接口都要求 `sessionId`；客户端在请求中始终携带。
 
 ## HTTP API 摘要
@@ -270,11 +350,11 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
 
 | 方法与路径 | 用途 |
 | --- | --- |
-| `GET /api/organization.state?sessionId=...` | 解析会话所属工作区/项目，返回状态、任务、项目元数据、工作区、DSH 权限目录、DSH Agent 预设名册和会话上下文 |
+| `GET /api/organization.state?sessionId=...` | 解析会话所属工作区/项目，返回状态（含员工 MCP 配置）、任务、项目元数据、工作区、DSH 权限目录、DSH Agent 预设名册和会话上下文 |
 | `POST /api/organization.project.create` | `{sessionId, teamName?}`：为当前工作区创建项目（幂等） |
-| `POST /api/organization.employee.save` | 新增或更新员工（含 Agent 预设、DSH 权限预设与群聊可见范围；切换已有会话员工的 Agent 预设会重置其会话） |
-| `POST /api/organization.employee.delete` | 删除员工并修复汇报、群聊与路由引用 |
-| `POST /api/organization.employee.open` | 打开或创建员工的 DSH 会话 |
+| `POST /api/organization.employee.save` | 新增或更新员工（含 Agent 预设、MCP 服务器、DSH 权限预设与群聊可见范围；切换预设重置会话，仅 MCP 变更重载连接并保留会话） |
+| `POST /api/organization.employee.delete` | 删除员工、释放其 MCP 连接/会话句柄，并修复汇报、群聊与路由引用 |
+| `POST /api/organization.employee.open` | 打开或创建员工的 DSH 会话，并按需挂载其 MCP 服务器 |
 | `POST /api/organization.team.save` | 保存团队名称、描述、路由员工、项目默认 DSH 权限 |
 | `POST /api/organization.group.save` | 新建或编辑群聊、成员 |
 | `POST /api/organization.group.delete` | 删除群聊 |
@@ -298,6 +378,10 @@ API Key 适配器），不再内置即时确认、跨员工派活工具或组织
 | 单员工轮次 watchdog | 默认 10 分钟（超时中止该员工本轮任务；可由编排器配置，0 关闭） |
 | Agent 预设 ID | 120 字符；小写字母、数字和连字符，以字母或数字开头 |
 | 权限预设名长度 | 120 字符 |
+| 每员工 MCP 服务器 | 最多 8 个 |
+| MCP serverName | 1–32 字符；仅字母、数字、下划线和连字符；同一员工内唯一（不同员工可同名） |
+| MCP 其他字段 | command ≤2000 字符；args ≤128 项（单项 ≤4000 字符）；cwd / URL ≤2000 字符；env / headers 各 ≤128 项（key ≤200、value ≤8000 字符）；高级配置 JSON 每 server ≤32768 字节（UTF-8）；`oauth` 暂不支持 |
+| MCP 启动预算 | 默认 30000ms（未设置 `startupTimeoutMs` 时；多 server 并行启动，可由高级字段覆盖） |
 | 单条消息图片 | 前端最多 8 张、单张 10 MB、合计 20 MB；存储校验最多 20 张，其余按 DSH 附件服务限制 |
 
 ## 目录结构
@@ -309,9 +393,11 @@ cordis.patch.yml         bundle 补丁与 organization-employee 兼容预设
 src/contracts.js         API 常量、默认值、错误类型
 src/projects.js          项目注册表、项目存储路径、旧数据迁移
 src/store.js             校验、树结构、持久化、旧数据归一化
-src/orchestrator.js      员工会话、Agent 预设挂载、群聊路由、任务调度与 watchdog
+src/mcp-config.js        MCP 服务器配置校验与归一化（纯结构）
+src/mcp-dsh.js           DSH 原生 MCP 挂载（动态导入 mcp-client / scope）
+src/orchestrator.js      员工会话、Agent 预设与 MCP 挂载、群聊路由、任务调度与 watchdog
 src/adapter.js           每员工 OpenAI 兼容流式 LLM 适配器
-tests/                   node:test 单元与集成测试
+tests/                   node:test 单元与集成测试（含 MCP 配置校验）
 docs/API.md              宿主/客户端契约
 ```
 
@@ -325,12 +411,16 @@ node --check client.js
 测试覆盖存储校验与树结构、旧数据归一化、OpenAI 兼容适配器、群聊路由编排、
 DSH 权限预设继承、群聊可见范围与 `@所有人`、任务调度与 watchdog、提示词上下文
 过滤（历史 ack 与 DM 其他员工消息）、员工 Agent 预设挂载、切换与忙碌/参与任务
-保护、恢复/重置失败处理、图片附件、私聊 1:1 隔离、项目隔离、项目注册表与旧数据
-迁移，以及宿主路由（含 Agent 预设名册与校验）。测试数量会随改造调整，文档不
-固定具体数字。
+保护、MCP 配置校验、按员工挂载与作用域隔离、MCP 重载/释放与失败回滚、恢复/重置
+失败处理、图片附件、私聊 1:1 隔离、项目隔离、项目注册表与旧数据迁移，以及宿主
+路由（含 Agent 预设名册与校验）。测试数量会随改造调整，文档不固定具体数字。
 
 修改 `client.js` 后需在 DSH Web 中重新加载插件（或刷新页面让 bundle 重新加载）
 才能看到界面变化。
+
+`src/mcp-dsh.js` 只在运行时动态导入。若只修改该文件，插件热重载可能仍使用旧
+模块；需要重载/重启 DSH，或同时修改被静态引用的文件（如 `index.js`、
+`src/orchestrator.js`）。
 
 ## 已知限制
 
@@ -368,6 +458,30 @@ DSH 权限预设继承、群聊可见范围与 `@所有人`、任务调度与 wa
   交互工具；组织任务在后台执行，无人即时回答时 `ask_user_question` 可能失败或
   等待。员工提示词已要求不要进入计划模式、不要调用这类工具，把需确认的信息
   写入最终回复。
+- MCP 作用域：MCP 工具、instructions 与 DSH mcp-client 的资源工具只挂载在员工
+  本人的 Agent 作用域，**原生子代理不继承**；其他员工和主 DSH 会话看不到作用域
+  内的工具、instructions 与资源。不同员工可以使用相同 `serverName`，互不冲突。
+- MCP 挂载路径：只有经组织插件创建/恢复员工 Agent 时（组织面板聊天、
+  `employee.open` 等）才挂载 MCP；直接通过 DSH 恢复员工会话不保证 MCP 已挂载，
+  请在组织面板打开或发送消息。
+- MCP 校验/启动/状态：保存时只做配置校验，不探测服务器连通性，也不创建会话或
+  建立连接；首次打开员工可能等待启动预算（未设 `startupTimeoutMs` 时默认
+  30000ms，多 server 并行，可由高级字段覆盖；MCP 重载后的首条消息同样可能
+  等待）。连接/激活失败、`failOnStartupError: true` 下的启动失败和运行时
+  挂载失败只记录 `[dsh-organization]` warning，失败 server 的工具不可用，员工
+  继续使用其他工具；重连由 DSH mcp-client 处理。状态接口和界面不提供实时连接
+  状态；`toolLoading: "on-demand"` 时 MCP 工具需显式加载后才可用。
+- MCP 密钥与 OAuth：`oauth` 暂不支持；表单高级配置会拦截，服务端也会返回
+  `400 ORG_BAD_MCP`；`env` 与 `headers` 以明文保存在项目数据文件并随 `state`
+  回显给已授权的组织前端
+  （不加密、不掩码；卡片仅显示数量和服务器名，编辑表单可读回完整配置）。建议
+  使用 DSH credential 模板 `${credential:REF}` 配合 `expandTemplates: true`
+  （依赖 DSH credentials 服务），不要明文保存 token。
+- MCP 依赖与版本：插件声明 peerDependencies `@deepseek-ai/dsh-mcp-client`、
+  `@deepseek-ai/dsh-scope`（`>=0.4.0-alpha.1 <0.5.0`，与 DSH 0.4.x 对齐；当前
+  已在 DSH 0.4.0-alpha.1 上验证）；MCP 包不可用时保存非空 MCP 配置返回
+  `503 ORG_MCP_UNAVAILABLE`，运行期挂载失败只记录 warning。缺少或不兼容 peer
+  包时请先修复 DSH 安装。
 - 群聊路由仍是保留的组织级派发层；原生 Agent Teams 未用于替换持久员工组织。
   员工内部执行与并行协助使用 DSH 原生工具/原生子代理，没有跨员工委派工具，
   员工之间的协作仅由用户 `@` 提及、`@所有人` 或群聊路由触发。
@@ -394,7 +508,8 @@ DSH 权限预设继承、群聊可见范围与 `@所有人`、任务调度与 wa
 - 目前没有项目重命名、删除或转移接口；`project.name` 在创建时确定，团队名称
   是独立的 `team.name`。
 - 删除员工/群聊不会回滚历史消息或删除对应的 DSH 会话；删除忙碌员工（忙碌定义
-  同切换 Agent 预设）会返回 `409 ORG_EMPLOYEE_BUSY`。
+  同切换 Agent 预设）会返回 `409 ORG_EMPLOYEE_BUSY`。删除员工会释放其 MCP
+  连接作用域，但不会删除 MCP 服务器本身。
 - 群聊消息不逐条自动唤醒所有员工，只由 `@提及`、`@所有人` 或路由员工拆解触发。
 
 ## 薄壳化取舍
@@ -405,6 +520,7 @@ DSH 权限预设继承、群聊可见范围与 `@所有人`、任务调度与 wa
 - **删除**：自研即时确认（ack）；自研 `team_delegate` 工具、异步组织委派、
   组织委派权限与子代理深度/数量限制；相关错误码与历史字段。
 - **启用**：员工通过 DSH 原生 Agent 预设获得工具、技能、原生子代理与上下文
-  压缩；员工的内部并行协助使用 DSH 原生子代理。
+  压缩；按员工挂载 DSH 原生 MCP 服务器；员工的内部并行协助使用 DSH 原生
+  子代理。
 - **边界**：群聊路由是保留的唯一组织级派发层；未用 DSH 原生 Agent Teams 替换
   持久员工组织。
