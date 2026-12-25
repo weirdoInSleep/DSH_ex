@@ -36,24 +36,16 @@ export function customProviderId(projectId, employeeId) {
   return `${PROVIDER_PREFIX}${scope}-${employeeId}`
 }
 
-export const DELEGATION_MODES = Object.freeze(['none', 'reports', 'subtree', 'custom'])
 export const CHAT_VISIBILITIES = Object.freeze(['all', 'groups', 'own'])
 export const MAX_PERMISSION_PRESET_LENGTH = 120
+export const DEFAULT_AGENT_PRESET = 'standard'
+/** Preset recorded by employee sessions created before per-employee presets. */
+export const LEGACY_EMPLOYEE_AGENT_PRESET = 'organization-employee'
+export const MAX_AGENT_PRESET_LENGTH = 120
 
-/**
- * Effective defaults for a new employee. Known seed roles keep their intended
- * default powers; every other employee starts without delegation or group
- * access and can be granted both in the organization UI.
- */
-export function defaultOrgPermissionsFor(employeeId) {
-  const seed = DEFAULT_EMPLOYEES.find((employee) => employee.id === employeeId)
-  if (seed?.orgPermissions) {
-    return {
-      ...seed.orgPermissions,
-      delegateTo: [...seed.orgPermissions.delegateTo],
-    }
-  }
-  return { delegation: 'none', delegateTo: [], chatVisibility: 'all' }
+/** Organization-level visibility defaults for a new employee. */
+export function defaultOrgPermissions() {
+  return { chatVisibility: 'all' }
 }
 
 export const DEFAULT_MODEL = Object.freeze({
@@ -64,10 +56,7 @@ export const DEFAULT_MODEL = Object.freeze({
 
 export const DEFAULT_BASE_URL = 'https://api.deepseek.com'
 
-/** Maximum depth of recruiter/worker levels and workers below one employee. */
 export const LIMITS = Object.freeze({
-  depth: 5,
-  count: 12,
   name: 60,
   role: 40,
   text: 4000,
@@ -78,7 +67,6 @@ export const LIMITS = Object.freeze({
   chatHistory: 400,
   jobs: 24,
   routerTasks: 8,
-  nestedMentions: 2,
 })
 
 /**
@@ -97,9 +85,8 @@ export const LIMITS = Object.freeze({
  * @property {string} apiKey
  * @property {string} baseUrl
  * @property {string} permissionPreset - empty means inherit the project default
- * @property {{ delegation: 'none'|'reports'|'subtree'|'custom', delegateTo: string[], chatVisibility: 'all'|'groups'|'own' }} orgPermissions
- * @property {number} subagentDepth
- * @property {number} subagentCount
+ * @property {string} agentPreset - DSH agent preset id (tools, skills, compaction)
+ * @property {{ chatVisibility: 'all'|'groups'|'own' }} orgPermissions
  * @property {string|null} sessionId
  * @property {number} createdAt
  * @property {number} updatedAt
@@ -113,7 +100,7 @@ export const LIMITS = Object.freeze({
  * @property {string} [senderName]
  * @property {string} text
  * @property {number} at
- * @property {string} [kind] - notice | plan | reply | error | ack
+ * @property {string} [kind] - notice | plan | reply | error
  * @property {string} [jobId]
  * @property {Array<{attachmentId:string, mediaType:string, bytes:number, width:number, height:number, name?:string}>} [attachments]
  */
@@ -155,8 +142,6 @@ export const DEFAULT_EMPLOYEES = Object.freeze([
     scope: '项目计划、任务分派、跨角色协调、风险与阻塞升级、里程碑与验收汇总。不直接替成员完成专业产出。',
     reportsTo: null,
     permissionPreset: '',
-    orgPermissions: { delegation: 'subtree', delegateTo: [], chatVisibility: 'all' },
-    subagentDepth: 2, subagentCount: 6,
   }),
   Object.freeze({
     id: 'emp-product-manager', name: '产品经理', role: '产品经理', avatar: '🧩', color: '#f2a15f',
@@ -164,8 +149,6 @@ export const DEFAULT_EMPLOYEES = Object.freeze([
     scope: '需求调研、竞品与场景分析、PRD、用户故事与验收标准、需求变更管理。不直接实现界面或服务端代码。',
     reportsTo: 'emp-project-manager',
     permissionPreset: '',
-    orgPermissions: { delegation: 'reports', delegateTo: [], chatVisibility: 'all' },
-    subagentDepth: 2, subagentCount: 4,
   }),
   Object.freeze({
     id: 'emp-ui-designer', name: 'UI 设计师', role: 'UI 设计师', avatar: '🎨', color: '#e873a4',
@@ -173,8 +156,6 @@ export const DEFAULT_EMPLOYEES = Object.freeze([
     scope: '交互设计、视觉设计、设计系统、图标与文案层级、可用性走查。不直接编写生产前端代码。',
     reportsTo: 'emp-product-manager',
     permissionPreset: '',
-    orgPermissions: { delegation: 'none', delegateTo: [], chatVisibility: 'all' },
-    subagentDepth: 2, subagentCount: 4,
   }),
   Object.freeze({
     id: 'emp-frontend', name: '前端开发', role: '前端开发', avatar: '⚡', color: '#4ca9e8',
@@ -182,8 +163,6 @@ export const DEFAULT_EMPLOYEES = Object.freeze([
     scope: '前端架构、UI 实现、客户端状态管理、API 集成、浏览器兼容与前端测试。不修改后端数据模型。',
     reportsTo: 'emp-product-manager',
     permissionPreset: '',
-    orgPermissions: { delegation: 'none', delegateTo: [], chatVisibility: 'all' },
-    subagentDepth: 3, subagentCount: 6,
   }),
   Object.freeze({
     id: 'emp-backend', name: '后端开发', role: '后端开发', avatar: '🛠️', color: '#52b788',
@@ -191,8 +170,6 @@ export const DEFAULT_EMPLOYEES = Object.freeze([
     scope: '服务端架构、数据库、API、后台任务、集成、日志与安全边界。不承担产品优先级决策。',
     reportsTo: 'emp-product-manager',
     permissionPreset: '',
-    orgPermissions: { delegation: 'none', delegateTo: [], chatVisibility: 'all' },
-    subagentDepth: 3, subagentCount: 6,
   }),
   Object.freeze({
     id: 'emp-operations', name: '运营', role: '运营', avatar: '📣', color: '#d9b44a',
@@ -200,15 +177,14 @@ export const DEFAULT_EMPLOYEES = Object.freeze([
     scope: '增长策略、内容与活动策划、用户沟通、数据指标与复盘。不直接变更产品实现范围。',
     reportsTo: 'emp-project-manager',
     permissionPreset: '',
-    orgPermissions: { delegation: 'none', delegateTo: [], chatVisibility: 'all' },
-    subagentDepth: 2, subagentCount: 3,
   }),
 ])
 
 export function createDefaultState(now = Date.now()) {
   const employees = DEFAULT_EMPLOYEES.map((seed, index) => ({
     ...seed,
-    orgPermissions: defaultOrgPermissionsFor(seed.id),
+    agentPreset: DEFAULT_AGENT_PRESET,
+    orgPermissions: defaultOrgPermissions(),
     provider: DEFAULT_MODEL.provider,
     model: DEFAULT_MODEL.model,
     reasoningEffort: DEFAULT_MODEL.reasoningEffort,

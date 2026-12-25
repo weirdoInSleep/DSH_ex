@@ -94,6 +94,33 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
     return value.trim()
   }
 
+  async function agentPresetCatalog() {
+    const service = ctx.agentPresets
+    if (!service || typeof service.list !== 'function') return []
+    try {
+      const rows = await service.list()
+      return (Array.isArray(rows) ? rows : [])
+        .filter((row) => row && typeof row.id === 'string' && row.id.trim() !== '')
+        .map((row) => ({
+          id: row.id,
+          ...(row.name ? { name: row.name } : {}),
+          ...(row.description ? { description: row.description } : {}),
+          ...(row.broken ? { broken: row.broken } : {}),
+        }))
+    } catch (error) {
+      log('warn', `读取 DSH Agent 预设失败：${error?.message || error}`)
+      return []
+    }
+  }
+
+  async function validateAgentPreset(presetId) {
+    const catalog = await agentPresetCatalog()
+    if (catalog.length === 0) return
+    const found = catalog.find((row) => row.id === presetId)
+    if (!found) throw new OrgError(`Agent 预设不存在：${presetId}`, 400, 'ORG_UNKNOWN_AGENT_PRESET')
+    if (found.broken) throw new OrgError(`Agent 预设不可用：${found.broken}`, 400, 'ORG_BROKEN_AGENT_PRESET')
+  }
+
   function imageService() {
     const service = ctx.attachments
     return service
@@ -322,6 +349,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
 
   async function respondForSession(sessionId) {
     const workspace = await resolveWorkspace(sessionId)
+    const agentPresets = await agentPresetCatalog()
     if (projects.listProjects().length === 0) {
       projects.adoptLegacyWorkspace({
         id: workspace.id,
@@ -340,6 +368,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
         project,
         workspace: { id: workspace.id, title: workspaceLabel(workspace), path: workspaceDirectory(workspace) },
         permissionCatalog: catalogSnapshot(),
+        agentPresets,
         context: {
           sessionId,
           currentPermissionPreset: currentPresetForSession(sessionId),
@@ -354,6 +383,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
       project: null,
       workspace: { id: workspace.id, title: workspaceLabel(workspace), path: workspaceDirectory(workspace) },
       permissionCatalog: catalogSnapshot(),
+      agentPresets,
       context: {
         sessionId,
         currentPermissionPreset: currentPresetForSession(sessionId),
@@ -428,11 +458,42 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
       if (!body.employee || typeof body.employee !== 'object' || Array.isArray(body.employee)) {
         throw new OrgError('缺少员工信息', 400, 'ORG_BAD_EMPLOYEE')
       }
+      const rawId = typeof body.employee.id === 'string' || typeof body.employee.id === 'number'
+        ? String(body.employee.id).trim()
+        : ''
+      const previous = rawId ? runtime.store.getEmployee(rawId) : null
       if (hasOwn(body.employee, 'permissionPreset')) {
         const permissionPreset = validatePresetName(body.employee.permissionPreset, '员工 DSH 权限预设', { allowEmpty: true })
         body.employee = { ...body.employee, permissionPreset }
       }
+      if (hasOwn(body.employee, 'agentPreset')) {
+        const rawAgentPreset = body.employee.agentPreset
+        if (typeof rawAgentPreset !== 'string') {
+          throw new OrgError('Agent 预设必须是字符串', 400, 'ORG_BAD_AGENT_PRESET')
+        }
+        const agentPreset = rawAgentPreset.trim()
+        if (!agentPreset) throw new OrgError('Agent 预设不能为空', 400, 'ORG_BAD_AGENT_PRESET')
+        await validateAgentPreset(agentPreset)
+        body.employee = { ...body.employee, agentPreset }
+        if (previous
+          && previous.agentPreset !== agentPreset
+          && (runtime.orchestrator.isEmployeeBusy(previous.id)
+            || runtime.orchestrator.employeeInActiveJob(previous.id))) {
+          throw new OrgError('该员工正在执行任务，请等待任务结束后再切换 Agent 预设。', 409, 'ORG_EMPLOYEE_BUSY')
+        }
+      }
       const saved = runtime.store.saveEmployee(body.employee)
+      if (previous && previous.agentPreset !== saved.agentPreset) {
+        try {
+          await runtime.orchestrator.resetEmployeeSession(saved.id)
+        } catch (error) {
+          if (previous.agentPreset) {
+            runtime.store.saveEmployee({ id: saved.id, agentPreset: previous.agentPreset })
+          }
+          runtime.orchestrator.employeeSaved(saved.id)
+          throw error
+        }
+      }
       runtime.orchestrator.employeeSaved(saved.id)
       return respondForSession(sessionId)
     },
@@ -444,7 +505,7 @@ export function createOrganizationHost({ ctx, manager, logger = console } = {}) 
       const id = requireString(body.id, '员工 ID')
       const existing = runtime.store.getEmployee(id)
       if (!existing) throw new OrgError('员工不存在', 404, 'ORG_NOT_FOUND')
-      if (runtime.orchestrator.isEmployeeBusy(id)) {
+      if (runtime.orchestrator.isEmployeeBusy(id) || runtime.orchestrator.employeeInActiveJob(id)) {
         throw new OrgError('该员工正在执行任务，请等待任务结束后再删除。', 409, 'ORG_EMPLOYEE_BUSY')
       }
       runtime.store.deleteEmployee(id)
@@ -588,7 +649,7 @@ export function apply(ctx) {
   const host = createOrganizationHost({ ctx })
   ctx.effect(() => {
     const disposers = host.registerRoutes()
-    return () => {
+    return async () => {
       for (const dispose of disposers) {
         try {
           dispose?.()
@@ -596,7 +657,7 @@ export function apply(ctx) {
           // The host is unloading; a route that is already gone is fine.
         }
       }
-      void host.dispose()
+      await host.dispose()
     }
   }, 'organization: routes and host lifetime')
 }

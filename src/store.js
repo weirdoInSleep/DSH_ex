@@ -14,18 +14,18 @@ import { randomUUID } from 'node:crypto'
 import {
   CHAT_VISIBILITIES,
   DEFAULT_BASE_URL,
+  DEFAULT_AGENT_PRESET,
   DEFAULT_MODEL,
-  DELEGATION_MODES,
+  LEGACY_EMPLOYEE_AGENT_PRESET,
   LIMITS,
+  MAX_AGENT_PRESET_LENGTH,
   MAX_PERMISSION_PRESET_LENGTH,
   OrgError,
   createDefaultState,
-  defaultOrgPermissionsFor,
+  defaultOrgPermissions,
 } from './contracts.js'
 
 const DEFAULT_AVATAR = '🙂'
-const DEFAULT_SUBAGENT_DEPTH = 2
-const DEFAULT_SUBAGENT_COUNT = 4
 const DEFAULT_COLORS = Object.freeze([
   '#7c6cf2',
   '#f2a15f',
@@ -122,17 +122,6 @@ function toPublicEmployee(employee) {
   return { ...rest, hasApiKey: Boolean(apiKey) }
 }
 
-function parseBoundedInteger(value, min, max, label) {
-  let parsed
-  if (typeof value === 'number') parsed = value
-  else if (typeof value === 'string' && value.trim() !== '') parsed = Number(value)
-  else throw new OrgError(`${label}必须是整数`, 400)
-  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
-    throw new OrgError(`${label}必须是 ${min} 到 ${max} 之间的整数`, 400)
-  }
-  return parsed
-}
-
 function isValidLoadedState(value) {
   return isPlainObject(value)
     && Array.isArray(value.employees)
@@ -140,56 +129,30 @@ function isValidLoadedState(value) {
     && isPlainObject(value.team)
 }
 
-/**
- * Upgrade data written by an earlier plugin version in place. Missing
- * organizational permissions inherit the seed defaults for the six known
- * roles; custom employees start with no delegation and all-group visibility.
- */
 function normalizeLoadedState(value) {
   const employees = Array.isArray(value.employees) ? value.employees : []
-  const knownIds = new Set(employees.map((employee) => employee?.id).filter((id) => typeof id === 'string'))
   for (const employee of employees) {
     if (!isPlainObject(employee)) continue
     if (typeof employee.permissionPreset !== 'string') employee.permissionPreset = ''
-    const fallback = defaultOrgPermissionsFor(employee.id)
     const raw = isPlainObject(employee.orgPermissions) ? employee.orgPermissions : {}
-    const delegation = DELEGATION_MODES.includes(raw.delegation) ? raw.delegation : fallback.delegation
     const chatVisibility = CHAT_VISIBILITIES.includes(raw.chatVisibility)
       ? raw.chatVisibility
-      : fallback.chatVisibility
-    const delegateTo = []
-    if (delegation === 'custom' && Array.isArray(raw.delegateTo)) {
-      const seen = new Set()
-      for (const rawId of raw.delegateTo) {
-        if (typeof rawId !== 'string') continue
-        const id = rawId.trim()
-        if (!id || id === employee.id || !knownIds.has(id) || seen.has(id)) continue
-        seen.add(id)
-        delegateTo.push(id)
-      }
+      : 'all'
+    employee.orgPermissions = { chatVisibility }
+    // Sessions created before per-employee presets were recorded under the
+    // bundled compacting preset. Keep them there; that preset now mirrors the
+    // full native tool set. Every other employee starts on the native default.
+    if (typeof employee.agentPreset !== 'string' || employee.agentPreset.trim() === '') {
+      employee.agentPreset = typeof employee.sessionId === 'string' && employee.sessionId.trim() !== ''
+        ? LEGACY_EMPLOYEE_AGENT_PRESET
+        : DEFAULT_AGENT_PRESET
+    } else {
+      employee.agentPreset = employee.agentPreset.trim()
     }
-    employee.orgPermissions = { delegation, delegateTo, chatVisibility }
+    delete employee.subagentDepth
+    delete employee.subagentCount
   }
   return value
-}
-
-function normalizeDelegateIds(value, employees, selfId) {
-  if (!Array.isArray(value)) throw new OrgError('指定派活对象必须是数组', 400)
-  const known = new Set(employees.map((employee) => employee.id))
-  const seen = new Set()
-  const result = []
-  for (const raw of value) {
-    if (typeof raw !== 'string') throw new OrgError('指定派活对象 ID 无效', 400)
-    const id = raw.trim()
-    if (!id) continue
-    if (id === selfId) throw new OrgError('不能指定自己为派活对象', 400, 'ORG_SELF_DELEGATE')
-    if (!known.has(id)) throw new OrgError(`指定派活对象不存在：${id}`, 400, 'ORG_DELEGATE_NOT_FOUND')
-    if (!seen.has(id)) {
-      seen.add(id)
-      result.push(id)
-    }
-  }
-  return result
 }
 
 /** Validate that reportsTo forms a forest over the given employees. */
@@ -428,9 +391,8 @@ export function createOrganizationStore({
         apiKey: '',
         baseUrl: DEFAULT_BASE_URL,
         permissionPreset: '',
-        orgPermissions: { delegation: 'none', delegateTo: [], chatVisibility: 'all' },
-        subagentDepth: DEFAULT_SUBAGENT_DEPTH,
-        subagentCount: DEFAULT_SUBAGENT_COUNT,
+        agentPreset: DEFAULT_AGENT_PRESET,
+        orgPermissions: defaultOrgPermissions(),
         sessionId: null,
         createdAt: ts,
         updatedAt: ts,
@@ -549,13 +511,6 @@ export function createOrganizationStore({
       employee.baseUrl = value
     }
 
-    if (provided('subagentDepth')) {
-      employee.subagentDepth = parseBoundedInteger(input.subagentDepth, 0, LIMITS.depth, '子智能体深度')
-    }
-    if (provided('subagentCount')) {
-      employee.subagentCount = parseBoundedInteger(input.subagentCount, 1, LIMITS.count, '子智能体数量')
-    }
-
     if (provided('permissionPreset')) {
       const rawValue = input.permissionPreset
       if (rawValue !== null && typeof rawValue !== 'string') {
@@ -568,40 +523,37 @@ export function createOrganizationStore({
       employee.permissionPreset = value
     }
 
+    if (provided('agentPreset')) {
+      if (typeof input.agentPreset !== 'string') {
+        throw new OrgError('Agent 预设必须是字符串', 400, 'ORG_BAD_AGENT_PRESET')
+      }
+      const value = input.agentPreset.trim()
+      if (!value) throw new OrgError('Agent 预设不能为空', 400, 'ORG_BAD_AGENT_PRESET')
+      if (value.length > MAX_AGENT_PRESET_LENGTH) {
+        throw new OrgError(`Agent 预设不能超过 ${MAX_AGENT_PRESET_LENGTH} 个字符`, 400, 'ORG_BAD_AGENT_PRESET')
+      }
+      if (!/^[a-z0-9][a-z0-9-]*$/.test(value)) {
+        throw new OrgError('Agent 预设 ID 只能包含小写字母、数字和连字符', 400, 'ORG_BAD_AGENT_PRESET')
+      }
+      employee.agentPreset = value
+    }
+
     if (provided('orgPermissions')) {
       if (!isPlainObject(input.orgPermissions)) throw new OrgError('组织权限格式无效', 400)
       const raw = input.orgPermissions
       const current = isPlainObject(employee.orgPermissions)
         ? employee.orgPermissions
-        : defaultOrgPermissionsFor(employee.id)
+        : defaultOrgPermissions()
       const providedPermission = (key) => Object.prototype.hasOwnProperty.call(raw, key) && raw[key] !== undefined
 
-      let delegation = current.delegation
-      if (providedPermission('delegation')) {
-        if (!DELEGATION_MODES.includes(raw.delegation)) {
-          throw new OrgError('派活权限无效', 400, 'ORG_BAD_DELEGATION')
-        }
-        delegation = raw.delegation
-      }
-
-      let chatVisibility = current.chatVisibility
+      let chatVisibility = CHAT_VISIBILITIES.includes(current.chatVisibility) ? current.chatVisibility : 'all'
       if (providedPermission('chatVisibility')) {
         if (!CHAT_VISIBILITIES.includes(raw.chatVisibility)) {
           throw new OrgError('群聊可见范围无效', 400, 'ORG_BAD_CHAT_VISIBILITY')
         }
         chatVisibility = raw.chatVisibility
       }
-
-      let delegateTo = Array.isArray(current.delegateTo) ? [...current.delegateTo] : []
-      if (providedPermission('delegateTo')) {
-        delegateTo = normalizeDelegateIds(raw.delegateTo, draft.employees, employee.id)
-      }
-      if (delegation !== 'custom') {
-        delegateTo = []
-      } else {
-        delegateTo = normalizeDelegateIds(delegateTo, draft.employees, employee.id)
-      }
-      employee.orgPermissions = { delegation, delegateTo, chatVisibility }
+      employee.orgPermissions = { chatVisibility }
     }
 
     employee.updatedAt = ts
@@ -651,11 +603,6 @@ export function createOrganizationStore({
     for (const employee of draft.employees) {
       if (employee.reportsTo === target.id) {
         employee.reportsTo = managerId
-        employee.updatedAt = ts
-      }
-      if (employee.orgPermissions && Array.isArray(employee.orgPermissions.delegateTo)
-        && employee.orgPermissions.delegateTo.includes(target.id)) {
-        employee.orgPermissions.delegateTo = employee.orgPermissions.delegateTo.filter((id) => id !== target.id)
         employee.updatedAt = ts
       }
     }

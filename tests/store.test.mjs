@@ -5,9 +5,12 @@ import os from 'node:os'
 import path from 'node:path'
 
 import {
+  DEFAULT_AGENT_PRESET,
   DEFAULT_BASE_URL,
   DEFAULT_MODEL,
+  LEGACY_EMPLOYEE_AGENT_PRESET,
   LIMITS,
+  MAX_AGENT_PRESET_LENGTH,
   OrgError,
   createDefaultState,
 } from '../src/contracts.js'
@@ -109,6 +112,12 @@ test('seeds six employees, default hierarchy/router and chats, and persists imme
       'emp-operations',
     ],
   )
+  for (const employee of state.employees) {
+    assert.equal(employee.agentPreset, DEFAULT_AGENT_PRESET)
+    assert.deepEqual(employee.orgPermissions, { chatVisibility: 'all' })
+    assert.equal('subagentDepth' in employee, false)
+    assert.equal('subagentCount' in employee, false)
+  }
   const reportsTo = Object.fromEntries(state.employees.map((employee) => [employee.id, employee.reportsTo]))
   assert.deepEqual(reportsTo, {
     'emp-project-manager': null,
@@ -168,8 +177,10 @@ test('creates an employee with defaults, a DM chat, and never exposes the raw ap
   assert.equal(created.model, DEFAULT_MODEL.model)
   assert.equal(created.reasoningEffort, DEFAULT_MODEL.reasoningEffort)
   assert.equal(created.baseUrl, DEFAULT_BASE_URL)
-  assert.equal(created.subagentDepth, 2)
-  assert.equal(created.subagentCount, 4)
+  assert.equal(created.agentPreset, DEFAULT_AGENT_PRESET)
+  assert.deepEqual(created.orgPermissions, { chatVisibility: 'all' })
+  assert.equal('subagentDepth' in created, false)
+  assert.equal('subagentCount' in created, false)
   assert.equal(created.sessionId, null)
   assert.equal(created.hasApiKey, true)
   assert.equal(Object.prototype.hasOwnProperty.call(created, 'apiKey'), false)
@@ -250,6 +261,15 @@ test('updating preserves omitted fields, sessionId, createdAt and apiKey unless 
   assert.equal(tampered.sessionId, 'session-abc')
   assert.equal(tampered.createdAt, createdAt)
 
+  // Switching the preset only updates the employee record; the host decides
+  // whether an existing session must be reset.
+  const switched = store.saveEmployee({ id: created.id, agentPreset: 'organization-employee' })
+  assert.equal(switched.agentPreset, 'organization-employee')
+  assert.equal(switched.sessionId, 'session-abc')
+  const keptAfterSwitch = store.saveEmployee({ id: created.id, name: '再改名' })
+  assert.equal(keptAfterSwitch.agentPreset, 'organization-employee')
+  assert.equal(keptAfterSwitch.sessionId, 'session-abc')
+
   expectOrgError(() => store.saveEmployee({ id: 'emp-missing', name: 'x' }), 404)
 
   const another = store.saveEmployee({ id: '', name: '另一人' })
@@ -258,17 +278,34 @@ test('updating preserves omitted fields, sessionId, createdAt and apiKey unless 
   assert.equal(store.getRawState().employees.length, 8)
 })
 
-test('validates subagent limits, model fields, names, base URL and reportsTo without partial mutation', () => {
+test('validates agent presets, organization permissions, model fields, names, base URL and reportsTo without partial mutation', () => {
   const { store, filePath } = setup()
   const before = JSON.stringify(store.snapshot())
   const fileBefore = fs.readFileSync(filePath, 'utf8')
 
-  for (const bad of [-1, LIMITS.depth + 1, 1.5, 'abc', null, true]) {
-    expectOrgError(() => store.saveEmployee({ name: 'x', subagentDepth: bad }), 400)
+  const invalidAgentPresets = [
+    '',
+    '   ',
+    42,
+    null,
+    true,
+    ['standard'],
+    'Standard',
+    'bad preset',
+    'bad_preset',
+    '-leading',
+    'a'.repeat(MAX_AGENT_PRESET_LENGTH + 1),
+  ]
+  for (const agentPreset of invalidAgentPresets) {
+    const error = expectOrgError(() => store.saveEmployee({ name: 'x', agentPreset }), 400)
+    assert.equal(error.code, 'ORG_BAD_AGENT_PRESET', `agentPreset ${JSON.stringify(agentPreset)}`)
   }
-  for (const bad of [0, LIMITS.count + 1, 2.5, 'abc', null]) {
-    expectOrgError(() => store.saveEmployee({ name: 'x', subagentCount: bad }), 400)
-  }
+  expectOrgError(() => store.saveEmployee({ name: 'x', orgPermissions: 'none' }), 400)
+  expectOrgError(() => store.saveEmployee({ name: 'x', orgPermissions: [] }), 400)
+  expectOrgError(
+    () => store.saveEmployee({ name: 'x', orgPermissions: { chatVisibility: 'everyone' } }),
+    400,
+  )
   expectOrgError(() => store.saveEmployee({ name: '   ' }), 400)
   expectOrgError(() => store.saveEmployee({ name: 42 }), 400)
   expectOrgError(() => store.saveEmployee({ name: 'x', role: 42 }), 400)
@@ -290,30 +327,160 @@ test('validates subagent limits, model fields, names, base URL and reportsTo wit
 
   const boundary = store.saveEmployee({
     name: '边界',
-    subagentDepth: LIMITS.depth,
-    subagentCount: LIMITS.count,
+    agentPreset: `custom-${'a'.repeat(MAX_AGENT_PRESET_LENGTH - 'custom-'.length)}`,
+    orgPermissions: { chatVisibility: 'groups' },
     reasoningEffort: 'low',
     baseUrl: 'http://localhost:8080/v1',
   })
-  assert.equal(boundary.subagentDepth, LIMITS.depth)
-  assert.equal(boundary.subagentCount, LIMITS.count)
+  assert.equal(boundary.agentPreset.length, MAX_AGENT_PRESET_LENGTH)
+  assert.match(boundary.agentPreset, /^custom-a+$/)
+  assert.deepEqual(boundary.orgPermissions, { chatVisibility: 'groups' })
   assert.equal(boundary.reasoningEffort, 'low')
   assert.equal(boundary.baseUrl, 'http://localhost:8080/v1')
 
-  const zero = store.saveEmployee({ name: '零深度', subagentDepth: 0, subagentCount: 1 })
-  assert.equal(zero.subagentDepth, 0)
-  assert.equal(zero.subagentCount, 1)
+  const legacy = store.saveEmployee({ name: '旧会话预设', agentPreset: '  organization-employee  ' })
+  assert.equal(legacy.agentPreset, LEGACY_EMPLOYEE_AGENT_PRESET)
 
-  // Numeric strings are accepted when they are valid integers.
-  const numericStrings = store.saveEmployee({ name: '数字字符串', subagentDepth: '3', subagentCount: '5' })
-  assert.equal(numericStrings.subagentDepth, 3)
-  assert.equal(numericStrings.subagentCount, 5)
+  // Legacy delegation/subagent fields are dropped instead of being validated.
+  const stripped = store.saveEmployee({
+    name: '旧组织权限',
+    agentPreset: 'standard',
+    subagentDepth: 3,
+    subagentCount: 6,
+    orgPermissions: {
+      delegation: 'custom',
+      delegateTo: ['emp-backend'],
+      chatVisibility: 'own',
+    },
+  })
+  assert.deepEqual(stripped.orgPermissions, { chatVisibility: 'own' })
+  assert.equal('subagentDepth' in stripped, false)
+  assert.equal('subagentCount' in stripped, false)
+
+  const invalidLegacyDelegation = store.saveEmployee({
+    name: '无效旧派活',
+    orgPermissions: { delegation: 'not-a-mode', delegateTo: 'not-an-array', chatVisibility: 'all' },
+  })
+  assert.deepEqual(invalidLegacyDelegation.orgPermissions, { chatVisibility: 'all' })
 
   // Update also validates and preserves state on failure.
   const snapshotAfterCreate = JSON.stringify(store.snapshot())
-  expectOrgError(() => store.saveEmployee({ id: boundary.id, subagentDepth: 99 }), 400)
+  expectOrgError(() => store.saveEmployee({ id: boundary.id, agentPreset: 'Bad Preset' }), 400)
   expectOrgError(() => store.saveEmployee({ id: boundary.id, name: '' }), 400)
   assert.equal(JSON.stringify(store.snapshot()), snapshotAfterCreate)
+})
+
+test('migrates legacy records to agentPreset and chatVisibility-only permissions on load', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-org-store-legacy-'))
+  const filePath = path.join(dir, 'organization', 'data.json')
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  const legacyState = {
+    version: 1,
+    team: {
+      name: 'Legacy Team',
+      description: '',
+      routerEmployeeId: 'emp-project-manager',
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    employees: [
+      {
+        id: 'emp-project-manager',
+        name: '项目经理',
+        sessionId: 'legacy-session',
+        orgPermissions: { delegation: 'subtree', delegateTo: [], chatVisibility: 'groups' },
+        subagentDepth: 2,
+        subagentCount: 6,
+      },
+      {
+        id: 'emp-frontend',
+        name: '前端开发',
+        sessionId: null,
+        orgPermissions: {
+          delegation: 'custom',
+          delegateTo: ['emp-backend'],
+          chatVisibility: 'own',
+        },
+        subagentDepth: 3,
+        subagentCount: 6,
+      },
+      {
+        id: 'emp-custom',
+        name: '自定义预设',
+        sessionId: 'legacy-session-2',
+        agentPreset: '  custom-preset  ',
+        orgPermissions: {},
+        subagentDepth: 1,
+        subagentCount: 2,
+      },
+      {
+        id: 'emp-blank-session',
+        name: '空白会话',
+        sessionId: '   ',
+        orgPermissions: { delegation: 'reports', chatVisibility: 'everyone' },
+        subagentDepth: 2,
+        subagentCount: 4,
+      },
+    ],
+    chats: [
+      {
+        id: 'dm-emp-project-manager',
+        kind: 'dm',
+        name: '项目经理',
+        employeeId: 'emp-project-manager',
+        memberIds: ['emp-project-manager'],
+        messages: [],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+  }
+  fs.writeFileSync(filePath, JSON.stringify(legacyState), 'utf8')
+
+  let clock = 5_000
+  const store = createOrganizationStore({ filePath, now: () => clock++, idFactory: makeIds() })
+  const byId = new Map(store.snapshot().employees.map((employee) => [employee.id, employee]))
+
+  // A legacy employee with a live session is pinned to the bundled employee preset.
+  const projectManager = byId.get('emp-project-manager')
+  assert.equal(projectManager.agentPreset, LEGACY_EMPLOYEE_AGENT_PRESET)
+  assert.equal(projectManager.permissionPreset, '')
+  assert.deepEqual(projectManager.orgPermissions, { chatVisibility: 'groups' })
+  assert.equal('delegation' in projectManager.orgPermissions, false)
+  assert.equal('delegateTo' in projectManager.orgPermissions, false)
+  assert.equal('subagentDepth' in projectManager, false)
+  assert.equal('subagentCount' in projectManager, false)
+
+  // No session means the native default preset; old delegation is dropped.
+  const frontend = byId.get('emp-frontend')
+  assert.equal(frontend.agentPreset, DEFAULT_AGENT_PRESET)
+  assert.equal(frontend.permissionPreset, '')
+  assert.deepEqual(frontend.orgPermissions, { chatVisibility: 'own' })
+  assert.equal('delegation' in frontend.orgPermissions, false)
+  assert.equal('delegateTo' in frontend.orgPermissions, false)
+  assert.equal('subagentDepth' in frontend, false)
+  assert.equal('subagentCount' in frontend, false)
+
+  // A recorded preset is trimmed and kept even when a session exists.
+  const custom = byId.get('emp-custom')
+  assert.equal(custom.agentPreset, 'custom-preset')
+  assert.deepEqual(custom.orgPermissions, { chatVisibility: 'all' })
+
+  // Whitespace-only session ids count as no session; invalid visibility falls back to all.
+  const blankSession = byId.get('emp-blank-session')
+  assert.equal(blankSession.agentPreset, DEFAULT_AGENT_PRESET)
+  assert.deepEqual(blankSession.orgPermissions, { chatVisibility: 'all' })
+
+  // The migrated shape is written back on the next state change.
+  store.saveEmployee({ name: '新员工' })
+  const onDisk = new Map(
+    JSON.parse(fs.readFileSync(filePath, 'utf8')).employees.map((employee) => [employee.id, employee]),
+  )
+  assert.equal(onDisk.get('emp-project-manager').agentPreset, LEGACY_EMPLOYEE_AGENT_PRESET)
+  assert.deepEqual(onDisk.get('emp-project-manager').orgPermissions, { chatVisibility: 'groups' })
+  assert.equal('subagentDepth' in onDisk.get('emp-project-manager'), false)
+  assert.equal('subagentCount' in onDisk.get('emp-project-manager'), false)
+  assert.equal('delegation' in onDisk.get('emp-frontend').orgPermissions, false)
 })
 
 test('rejects self-reporting and reporting cycles', () => {

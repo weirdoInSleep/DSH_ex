@@ -35,8 +35,6 @@ window.__ModuleLoader__.load({
       model: 200,
       baseUrl: 2000,
       apiKey: 4096,
-      depth: 5,
-      count: 12,
     });
     const REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high']);
     const DEFAULT_AVATAR = '🙂';
@@ -53,11 +51,27 @@ window.__ModuleLoader__.load({
       totalBytes: 20 * 1024 * 1024,
     });
     const IMAGE_FALLBACK_TEXT = '[图片]';
-    const DELEGATION_CHOICES = Object.freeze([
-      Object.freeze({ value: 'none', label: '不能派活' }),
-      Object.freeze({ value: 'reports', label: '只能派给直接下属' }),
-      Object.freeze({ value: 'subtree', label: '可派给所有下级（整个汇报子树）' }),
-      Object.freeze({ value: 'custom', label: '仅派给指定员工' }),
+    const DEFAULT_AGENT_PRESET = 'standard';
+    const LEGACY_AGENT_PRESET = 'organization-employee';
+    const AGENT_PRESET_DISPLAY_NAMES = Object.freeze({
+      standard: '标准',
+      minimal: '精简',
+      chat: '聊天',
+      ptc: 'PTC',
+      cordis: 'Creator',
+      'organization-employee': '组织员工',
+    });
+    const AGENT_PRESET_FALLBACKS = Object.freeze([
+      Object.freeze({
+        id: DEFAULT_AGENT_PRESET,
+        name: '标准',
+        description: 'DSH 原生默认预设：完整工具集，包含原生子代理、文件与终端、技能、Web、上下文压缩等。',
+      }),
+      Object.freeze({
+        id: LEGACY_AGENT_PRESET,
+        name: '组织员工',
+        description: '旧会话兼容预设：保留给已有会话的员工，工具集已升级为完整 DSH 原生工具集。',
+      }),
     ]);
     const CHAT_VISIBILITY_CHOICES = Object.freeze([
       Object.freeze({ value: 'all', label: '项目内所有群聊可见（含未加入的群）' }),
@@ -99,11 +113,6 @@ window.__ModuleLoader__.load({
       const g = parseInt(value.slice(3, 5), 16);
       const b = parseInt(value.slice(5, 7), 16);
       return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + alpha + ')';
-    }
-
-    function valueOrDash(value) {
-      if (value === null || value === undefined || value === '') return '—';
-      return String(value);
     }
 
     function twoDigits(value) {
@@ -273,6 +282,100 @@ window.__ModuleLoader__.load({
       };
     }
 
+    function normalizeAgentPresets(raw) {
+      if (!Array.isArray(raw)) return [];
+      const seen = new Set();
+      const presets = [];
+      raw.forEach((item) => {
+        if (!item || typeof item !== 'object') return;
+        const id = typeof item.id === 'string' ? item.id.trim() : '';
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        const broken = typeof item.broken === 'string'
+          ? item.broken.trim()
+          : Boolean(item.broken);
+        presets.push({
+          id,
+          name: typeof item.name === 'string' && item.name.trim()
+            ? item.name.trim()
+            : (AGENT_PRESET_DISPLAY_NAMES[id] || id),
+          description: typeof item.description === 'string' ? item.description.trim() : '',
+          broken,
+        });
+      });
+      return presets;
+    }
+
+    function defaultAgentPresetFor(employee) {
+      const source = employee && typeof employee === 'object' ? employee : {};
+      const preset = typeof source.agentPreset === 'string' ? source.agentPreset.trim() : '';
+      if (preset) return preset;
+      return typeof source.sessionId === 'string' && source.sessionId.trim()
+        ? LEGACY_AGENT_PRESET
+        : DEFAULT_AGENT_PRESET;
+    }
+
+    function agentPresetMeta(roster, value) {
+      const id = typeof value === 'string' ? value.trim() : '';
+      const list = Array.isArray(roster) ? roster : [];
+      const found = id ? list.find((item) => item && item.id === id) : null;
+      if (found) {
+        return {
+          id: found.id,
+          name: found.name || found.id,
+          description: found.description || '',
+          broken: found.broken || false,
+          missing: false,
+        };
+      }
+      const fallback = id ? AGENT_PRESET_FALLBACKS.find((item) => item.id === id) : null;
+      return {
+        id,
+        name: (fallback && fallback.name) || AGENT_PRESET_DISPLAY_NAMES[id] || id,
+        description: (fallback && fallback.description) || '',
+        broken: false,
+        missing: Boolean(id) && list.length > 0,
+      };
+    }
+
+    function agentPresetText(meta) {
+      if (!meta || !meta.id) return '未设置';
+      const name = meta.name && meta.name !== meta.id
+        ? meta.name + '（' + meta.id + '）'
+        : meta.id;
+      if (meta.missing) return name + ' · 当前值不在名册中';
+      if (meta.broken) {
+        return name + ' · 不可用' + (typeof meta.broken === 'string' ? '（' + meta.broken + '）' : '');
+      }
+      return name;
+    }
+
+    function agentPresetOptionText(choice) {
+      const base = agentPresetText(choice);
+      if (!choice || !choice.description) return base;
+      const description = choice.description.length > 72
+        ? choice.description.slice(0, 72) + '…'
+        : choice.description;
+      return base + ' — ' + description;
+    }
+
+    function buildAgentPresetChoices(roster, currentValue) {
+      const list = Array.isArray(roster) ? roster : [];
+      const source = list.length > 0 ? list : AGENT_PRESET_FALLBACKS;
+      const choices = source.map((item) => ({
+        id: item.id,
+        name: item.name || item.id,
+        description: item.description || '',
+        broken: item.broken || false,
+        missing: false,
+      }));
+      const current = typeof currentValue === 'string' ? currentValue.trim() : '';
+      if (current && !choices.some((choice) => choice.id === current)) {
+        choices.push(agentPresetMeta(list, current));
+      }
+      return choices;
+    }
+
     function normalizeContext(context, fallbackSessionId) {
       const source = context && typeof context === 'object' ? context : {};
       return {
@@ -327,19 +430,8 @@ window.__ModuleLoader__.load({
 
     function normalizeOrgPermissions(raw) {
       const source = raw && typeof raw === 'object' ? raw : {};
-      const delegationKnown = DELEGATION_CHOICES.some((option) => option.value === source.delegation);
       const visibilityKnown = CHAT_VISIBILITY_CHOICES.some((option) => option.value === source.chatVisibility);
-      const rawDelegates = Array.isArray(source.delegateTo) ? source.delegateTo : [];
-      const seen = new Set();
-      const delegateTo = [];
-      rawDelegates.forEach((id) => {
-        if (typeof id !== 'string' || !id || seen.has(id)) return;
-        seen.add(id);
-        delegateTo.push(id);
-      });
       return {
-        delegation: delegationKnown ? source.delegation : 'none',
-        delegateTo,
         chatVisibility: visibilityKnown ? source.chatVisibility : 'all',
       };
     }
@@ -355,10 +447,13 @@ window.__ModuleLoader__.load({
 
     function visibleChatMessages(chat) {
       const messages = Array.isArray(chat && chat.messages) ? chat.messages : [];
-      if (!chat || chat.kind !== 'dm') return messages;
-      return messages.filter((message) => (
-        !message || message.role !== 'employee' || message.senderId === chat.employeeId
-      ));
+      return messages.filter((message) => {
+        if (message && message.kind === 'ack') return false;
+        if (chat && chat.kind === 'dm') {
+          return !message || message.role !== 'employee' || message.senderId === chat.employeeId;
+        }
+        return true;
+      });
     }
 
     function buildOrgTree(employees) {
@@ -467,8 +562,7 @@ window.__ModuleLoader__.load({
         model: typeof source.model === 'string' && source.model ? source.model : DEFAULT_MODEL,
         reasoningEffort: REASONING_EFFORTS.indexOf(source.reasoningEffort) >= 0 ? source.reasoningEffort : DEFAULT_REASONING,
         baseUrl: typeof source.baseUrl === 'string' && source.baseUrl ? source.baseUrl : DEFAULT_BASE_URL,
-        subagentDepth: source.subagentDepth === null || source.subagentDepth === undefined ? 2 : String(source.subagentDepth),
-        subagentCount: source.subagentCount === null || source.subagentCount === undefined ? 4 : String(source.subagentCount),
+        agentPreset: defaultAgentPresetFor(source),
         permissionPreset: typeof source.permissionPreset === 'string' ? source.permissionPreset : '',
         orgPermissions: normalizeOrgPermissions(source.orgPermissions),
       };
@@ -2108,6 +2202,10 @@ input.dsh-org-color {
   line-height: 1.5;
   color: var(--dsh-org-text-3);
 }
+.dsh-org-emp-preset {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .dsh-org-emp-duties {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -2483,6 +2581,44 @@ input.dsh-org-color {
   line-height: 1.55;
   color: var(--dsh-org-text-2);
   overflow-wrap: anywhere;
+}
+
+/* agent preset detail */
+.dsh-org-preset-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border: 1px solid var(--dsh-org-border);
+  border-radius: 8px;
+  background: var(--dsh-org-surface);
+  font-size: 10px;
+  line-height: 1.55;
+  color: var(--dsh-org-text-2);
+  overflow-wrap: anywhere;
+}
+.dsh-org-preset-detail.is-warn {
+  border-color: color-mix(in srgb, var(--dsh-org-warn) 42%, transparent);
+  background: color-mix(in srgb, var(--dsh-org-warn) 8%, transparent);
+}
+.dsh-org-preset-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  color: var(--dsh-org-text);
+  font-weight: 600;
+}
+.dsh-org-preset-detail-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9px;
+  font-weight: 400;
+  color: var(--dsh-org-text-3);
+}
+.dsh-org-preset-detail-warn {
+  color: var(--dsh-org-warn);
+  font-size: 10px;
+  line-height: 1.5;
 }
 
 /* @所有人群聊提醒 chip */
@@ -3476,7 +3612,7 @@ input.dsh-org-color {
     function EmployeeCard(props) {
       const {
         employee, managerName, onEdit, onOpen, onDelete, openingId,
-        permissionCatalog, projectDefaultLabel,
+        permissionCatalog, projectDefaultLabel, agentPresets,
       } = props;
       const [confirming, setConfirming] = useState(false);
       const [deleting, setDeleting] = useState(false);
@@ -3491,15 +3627,19 @@ input.dsh-org-color {
       const permissionLabel = employee.permissionPreset
         ? 'DSH 权限：' + permissionPresetName(permissionCatalog, employee.permissionPreset, employee.permissionPreset)
         : 'DSH 权限：继承项目默认（' + (projectDefaultLabel || '未设置') + '）';
-      const delegationLabel = '派活：' + choiceLabel(DELEGATION_CHOICES, permissions.delegation, '不能派活')
-        + (permissions.delegation === 'custom' && permissions.delegateTo.length > 0
-          ? '（' + permissions.delegateTo.length + ' 人）'
-          : '');
       const chatLabel = '群聊：' + choiceLabel(
         CHAT_VISIBILITY_CHOICES,
         permissions.chatVisibility,
         '项目内所有群聊可见（含未加入的群）',
       );
+      const presetInfo = agentPresetMeta(agentPresets, defaultAgentPresetFor(employee));
+      const presetLabel = 'Agent 预设：' + agentPresetText(presetInfo);
+      const presetTitle = [
+        presetInfo.id,
+        presetInfo.description,
+        presetInfo.missing ? '当前值不在 DSH 预设名册中' : '',
+        presetInfo.broken ? '当前不可用' : '',
+      ].filter(Boolean).join(' · ');
 
       const handleDelete = async () => {
         if (deleting) return;
@@ -3530,11 +3670,10 @@ input.dsh-org-color {
             h('div', { className: 'dsh-org-emp-line', title: modelSummary || '未设置模型' }, modelSummary || '未设置模型'),
             h('div', { className: 'dsh-org-emp-meta' },
               h('span', null, '汇报：' + (managerName || '—')),
-              h('span', null, '子代理：深度 ' + valueOrDash(employee.subagentDepth) + ' · 每层 ' + valueOrDash(employee.subagentCount)),
+              h('span', { className: 'dsh-org-emp-preset', title: presetTitle || presetLabel }, presetLabel),
             ),
             h('div', { className: 'dsh-org-emp-perms' },
               h('span', { className: 'dsh-org-permchip is-accent', title: permissionLabel }, permissionLabel),
-              h('span', { className: 'dsh-org-permchip', title: delegationLabel }, delegationLabel),
               h('span', { className: 'dsh-org-permchip', title: chatLabel }, chatLabel),
             ),
           ),
@@ -3590,7 +3729,7 @@ input.dsh-org-color {
     function TeamView(props) {
       const {
         team, employees, onSaveTeam, onAddEmployee, onEditEmployee,
-        onDeleteEmployee, onOpenEmployee, openingId, project, permissionCatalog,
+        onDeleteEmployee, onOpenEmployee, openingId, project, permissionCatalog, agentPresets,
       } = props;
       const { roots, orphaned } = useMemo(() => buildOrgTree(employees), [employees]);
       const employeesById = useMemo(() => {
@@ -3617,6 +3756,7 @@ input.dsh-org-color {
           openingId,
           permissionCatalog,
           projectDefaultLabel,
+          agentPresets,
           onEdit: onEditEmployee,
           onOpen: onOpenEmployee,
           onDelete: onDeleteEmployee,
@@ -3673,7 +3813,9 @@ input.dsh-org-color {
     /* ------------------------------------------------------------------ */
 
     function EmployeeModal(props) {
-      const { employee, employees, team, onClose, onSave, project, permissionCatalog } = props;
+      const {
+        employee, employees, team, onClose, onSave, project, permissionCatalog, agentPresets,
+      } = props;
       const isEdit = Boolean(employee && employee.id);
       const [prefix] = useState(() => 'dsh-org-emp-' + (++formSequence));
       const [form, setForm] = useState(() => employeeToForm(employee, employees, team));
@@ -3689,14 +3831,8 @@ input.dsh-org-color {
         excluded.add(employee.id);
         return employees.filter((item) => !excluded.has(item.id));
       }, [employees, employee, isEdit]);
-      const delegateCandidates = useMemo(() => {
-        if (!isEdit) return employees;
-        return employees.filter((item) => item && item.id !== employee.id);
-      }, [employees, employee, isEdit]);
-      const delegateCandidateIds = useMemo(
-        () => new Set(delegateCandidates.map((item) => item.id)),
-        [delegateCandidates],
-      );
+      const agentPresetRoster = Array.isArray(agentPresets) ? agentPresets : [];
+      const initialAgentPreset = defaultAgentPresetFor(employee);
       const catalogOptions = permissionCatalog && Array.isArray(permissionCatalog.options)
         ? permissionCatalog.options
         : [];
@@ -3711,6 +3847,10 @@ input.dsh-org-color {
       if (form.permissionPreset && !presetChoices.some((option) => option.value === form.permissionPreset)) {
         presetChoices.push({ value: form.permissionPreset, name: form.permissionPreset });
       }
+      const currentAgentPresetValue = typeof form.agentPreset === 'string' ? form.agentPreset : '';
+      const agentPresetChoices = buildAgentPresetChoices(agentPresetRoster, currentAgentPresetValue);
+      const selectedAgentPreset = agentPresetChoices.find((choice) => choice.id === currentAgentPresetValue) || null;
+      const agentPresetChanged = currentAgentPresetValue !== initialAgentPreset;
 
       const updateField = (field, value) => {
         setForm((previous) => {
@@ -3733,33 +3873,11 @@ input.dsh-org-color {
           next.orgPermissions = Object.assign({}, previous.orgPermissions, { [field]: value });
           return next;
         });
-        const errorKey = field === 'delegation' ? 'delegation' : field;
         setErrors((previous) => {
-          if (!previous[errorKey] && !previous.orgPermissions) return previous;
+          if (!previous[field] && !previous.orgPermissions) return previous;
           const next = Object.assign({}, previous);
-          delete next[errorKey];
+          delete next[field];
           delete next.orgPermissions;
-          return next;
-        });
-        setFormError(null);
-      };
-
-      const toggleDelegate = (id) => {
-        if (!delegateCandidateIds.has(id)) return;
-        setForm((previous) => {
-          const permissions = previous.orgPermissions || { delegation: 'none', delegateTo: [], chatVisibility: 'all' };
-          const current = Array.isArray(permissions.delegateTo) ? permissions.delegateTo : [];
-          const delegateTo = current.indexOf(id) >= 0
-            ? current.filter((item) => item !== id)
-            : current.concat(id);
-          const next = Object.assign({}, previous);
-          next.orgPermissions = Object.assign({}, permissions, { delegateTo });
-          return next;
-        });
-        setErrors((previous) => {
-          if (!previous.delegateTo) return previous;
-          const next = Object.assign({}, previous);
-          delete next.delegateTo;
           return next;
         });
         setFormError(null);
@@ -3833,15 +3951,13 @@ input.dsh-org-color {
         const baseUrl = form.baseUrl.trim();
         if (baseUrl.length > LIMITS.baseUrl) nextErrors.baseUrl = 'Base URL 不能超过 ' + LIMITS.baseUrl + ' 个字符';
         else if (baseUrl && !/^https?:\/\//i.test(baseUrl)) nextErrors.baseUrl = 'Base URL 必须以 http:// 或 https:// 开头';
-        const depthText = String(form.subagentDepth).trim();
-        const depth = Number(depthText);
-        if (depthText === '' || !Number.isInteger(depth) || depth < 0 || depth > LIMITS.depth) {
-          nextErrors.subagentDepth = '子代理深度必须是 0–' + LIMITS.depth + ' 的整数';
-        }
-        const countText = String(form.subagentCount).trim();
-        const count = Number(countText);
-        if (countText === '' || !Number.isInteger(count) || count < 1 || count > LIMITS.count) {
-          nextErrors.subagentCount = '子代理数量必须是 1–' + LIMITS.count + ' 的整数';
+        const agentPreset = typeof form.agentPreset === 'string' ? form.agentPreset.trim() : '';
+        if (!agentPreset) {
+          nextErrors.agentPreset = '请选择 Agent 预设';
+        } else if (agentPresetRoster.length > 0) {
+          const presetEntry = agentPresetRoster.find((item) => item.id === agentPreset);
+          if (!presetEntry) nextErrors.agentPreset = '请选择 DSH 预设名册中可用的 Agent 预设';
+          else if (presetEntry.broken) nextErrors.agentPreset = '该 Agent 预设当前不可用，请选择其他预设';
         }
         const keyValue = apiKeyValue.trim();
         if (keyValue.length > LIMITS.apiKey) nextErrors.apiKey = 'API Key 过长';
@@ -3853,14 +3969,7 @@ input.dsh-org-color {
           nextErrors.permissionPreset = '请选择有效的 DSH 执行权限';
         }
         const permissions = normalizeOrgPermissions(form.orgPermissions);
-        const delegation = permissions.delegation;
         const chatVisibility = permissions.chatVisibility;
-        const delegateTo = delegation === 'custom'
-          ? permissions.delegateTo.filter((id) => delegateCandidateIds.has(id))
-          : [];
-        if (delegation === 'custom' && delegateTo.length === 0) {
-          nextErrors.delegateTo = '请至少选择一位可派活的员工';
-        }
         setErrors(nextErrors);
         if (Object.keys(nextErrors).length > 0) return;
 
@@ -3876,10 +3985,9 @@ input.dsh-org-color {
           model,
           reasoningEffort,
           baseUrl,
-          subagentDepth: depth,
-          subagentCount: count,
+          agentPreset,
           permissionPreset,
-          orgPermissions: { delegation, delegateTo, chatVisibility },
+          orgPermissions: { chatVisibility },
         };
         if (isEdit) {
           payload.id = employee.id;
@@ -3905,7 +4013,66 @@ input.dsh-org-color {
         ? form.reportsTo
         : '';
       const orgPermissions = normalizeOrgPermissions(form.orgPermissions);
-      const delegateSelectedCount = orgPermissions.delegateTo.filter((id) => delegateCandidateIds.has(id)).length;
+      const agentPresetHint = agentPresetRoster.length === 0
+        ? '预设决定该员工的工具、技能与能力定义；当前未读取到 DSH 预设名册，已提供回退选项。'
+        : '预设决定该员工的工具、技能与能力定义；名册来自 DSH Agent 预设。';
+      const agentPresetField = field({
+        key: 'agentPreset',
+        label: 'Agent 预设',
+        required: true,
+        wide: true,
+        error: errors.agentPreset,
+        hint: agentPresetHint,
+        children: (id) => h(React.Fragment, null,
+          h('select', {
+            id,
+            className: 'dsh-org-select',
+            value: currentAgentPresetValue,
+            onChange: (event) => updateField('agentPreset', event.target.value),
+          },
+            h('option', { value: '', disabled: true }, '请选择 Agent 预设'),
+            agentPresetChoices.map((choice) => h('option', {
+              key: choice.id,
+              value: choice.id,
+              disabled: Boolean(choice.broken) && choice.id !== currentAgentPresetValue,
+              title: choice.description || undefined,
+            }, agentPresetOptionText(choice))),
+          ),
+          selectedAgentPreset
+            ? h('div', {
+                className: 'dsh-org-preset-detail'
+                  + (selectedAgentPreset.broken || selectedAgentPreset.missing ? ' is-warn' : ''),
+              },
+                h('div', { className: 'dsh-org-preset-detail-head' },
+                  h('span', null, selectedAgentPreset.name || selectedAgentPreset.id),
+                  selectedAgentPreset.name && selectedAgentPreset.name !== selectedAgentPreset.id
+                    ? h('span', { className: 'dsh-org-preset-detail-id' }, selectedAgentPreset.id)
+                    : null,
+                ),
+                selectedAgentPreset.description
+                  ? h('span', null, selectedAgentPreset.description)
+                  : null,
+                selectedAgentPreset.missing
+                  ? h('span', { className: 'dsh-org-preset-detail-warn' },
+                      '当前值不在 DSH 预设名册中，请重新选择可用的 Agent 预设后再保存。',
+                    )
+                  : null,
+                selectedAgentPreset.broken
+                  ? h('span', { className: 'dsh-org-preset-detail-warn' },
+                      '该预设当前不可用'
+                      + (typeof selectedAgentPreset.broken === 'string' ? '：' + selectedAgentPreset.broken : '')
+                      + '，请选择其他预设。',
+                    )
+                  : null,
+                agentPresetChanged && isEdit && employee && employee.sessionId
+                  ? h('span', { className: 'dsh-org-preset-detail-warn' },
+                      '保存后将开启新的员工会话；旧 DSH 会话仍保留，系统聊天记录不受影响。',
+                    )
+                  : null,
+              )
+            : null,
+        ),
+      });
       const keyPlaceholder = clearKey
         ? '已标记清除，保存后生效'
         : (isEdit
@@ -4040,6 +4207,15 @@ input.dsh-org-color {
               }),
             }),
           ),
+          h('div', { className: 'dsh-org-form-section' }, 'Agent 预设（工具与能力定义）'),
+          h('div', { className: 'dsh-org-form-grid' },
+            agentPresetField,
+            h('p', { className: 'dsh-org-perm-note dsh-org-field-wide', role: 'note' },
+              'standard 提供完整 DSH 工具集（含原生子代理、文件/终端、技能、Web、上下文压缩等）。'
+              + '预设由 DSH 统一管理：可在 DSH 的 Creator 模式中创建或自定义预设，然后回到这里选择。'
+              + '已有会话的员工更换预设时，系统会自动开启新的员工会话（旧 DSH 会话仍保留，系统聊天记录不受影响）；员工正在执行任务时需等待任务结束后再切换。',
+            ),
+          ),
           h('div', { className: 'dsh-org-form-section' }, '组织权限'),
           h('div', { className: 'dsh-org-form-grid' },
             field({
@@ -4062,27 +4238,10 @@ input.dsh-org-color {
               ),
             }),
             field({
-              key: 'delegation',
-              label: '派活范围',
-              error: errors.delegation,
-              hint: '仅约束 AI 之间的任务委派；你始终可以指挥所有员工。',
-              children: (id) => h('select', {
-                id,
-                className: 'dsh-org-select',
-                value: orgPermissions.delegation,
-                onChange: (event) => updateOrgPermission('delegation', event.target.value),
-              },
-                DELEGATION_CHOICES.map((option) => h('option', {
-                  key: option.value,
-                  value: option.value,
-                }, option.label)),
-              ),
-            }),
-            field({
               key: 'chatVisibility',
               label: '群聊可见范围',
               error: errors.chatVisibility,
-              hint: '仅约束 AI 之间的群聊协作；你始终可以看到全部聊天。',
+              hint: '控制该员工可以参与哪些群聊；你始终可以看到项目内全部聊天。',
               children: (id) => h('select', {
                 id,
                 className: 'dsh-org-select',
@@ -4095,50 +4254,8 @@ input.dsh-org-color {
                 }, option.label)),
               ),
             }),
-            orgPermissions.delegation === 'custom'
-              ? h('div', {
-                  className: 'dsh-org-members-field dsh-org-field-wide' + (errors.delegateTo ? ' has-error' : ''),
-                },
-                  h('div', { className: 'dsh-org-members-head' },
-                    h('div', { className: 'dsh-org-field-label' },
-                      '指定可派活的员工',
-                      h('span', { className: 'dsh-org-count' },
-                        '已选 ' + delegateSelectedCount + ' / ' + delegateCandidates.length,
-                      ),
-                    ),
-                  ),
-                  delegateCandidates.length === 0
-                    ? h('span', { className: 'dsh-org-field-hint' }, '没有其他员工可供选择，请先添加更多员工。')
-                    : h('div', { className: 'dsh-org-checkgrid' },
-                        delegateCandidates.map((item) => {
-                          const inputId = prefix + '-delegate-' + item.id;
-                          const checked = orgPermissions.delegateTo.indexOf(item.id) >= 0;
-                          return h('label', {
-                            key: item.id,
-                            htmlFor: inputId,
-                            className: 'dsh-org-check' + (checked ? ' is-checked' : ''),
-                          },
-                            h('input', {
-                              id: inputId,
-                              type: 'checkbox',
-                              checked,
-                              onChange: () => toggleDelegate(item.id),
-                            }),
-                            h(Avatar, { avatar: item.avatar, color: item.color, size: 'xs' }),
-                            h('span', { className: 'dsh-org-check-name' }, item.name || '未命名员工'),
-                            item.role
-                              ? h('span', { className: 'dsh-org-check-role', title: item.role }, item.role)
-                              : null,
-                          );
-                        }),
-                      ),
-                  errors.delegateTo
-                    ? h('span', { className: 'dsh-org-fielderr', role: 'alert' }, errors.delegateTo)
-                    : null,
-                )
-              : null,
             h('p', { className: 'dsh-org-perm-note dsh-org-field-wide', role: 'note' },
-              '以上权限仅限制 AI 员工之间的派活与群聊协作；你始终可以看到项目内全部聊天，也可以直接指挥任何员工。',
+              '以上组织权限只控制群聊可见范围；你始终可以看到项目内全部聊天，也可以直接指挥任何员工。',
             ),
           ),
           h('div', { className: 'dsh-org-form-section' }, '模型与密钥'),
@@ -4219,39 +4336,6 @@ input.dsh-org-color {
               h('span', { className: 'dsh-org-field-hint' }, keyHint),
               errors.apiKey ? h('span', { className: 'dsh-org-fielderr', role: 'alert' }, errors.apiKey) : null,
             ),
-          ),
-          h('div', { className: 'dsh-org-form-section' }, '子代理'),
-          h('div', { className: 'dsh-org-form-grid' },
-            field({
-              key: 'subagentDepth', label: '子代理深度', error: errors.subagentDepth,
-              hint: '0–5；0 表示不再委派子代理。',
-              children: (id) => h('input', {
-                id,
-                type: 'number',
-                className: 'dsh-org-input',
-                value: form.subagentDepth,
-                min: 0,
-                max: LIMITS.depth,
-                step: 1,
-                inputMode: 'numeric',
-                onChange: (event) => updateField('subagentDepth', event.target.value),
-              }),
-            }),
-            field({
-              key: 'subagentCount', label: '每层子代理数量', error: errors.subagentCount,
-              hint: '1–12；限制每层并行委派的数量。',
-              children: (id) => h('input', {
-                id,
-                type: 'number',
-                className: 'dsh-org-input',
-                value: form.subagentCount,
-                min: 1,
-                max: LIMITS.count,
-                step: 1,
-                inputMode: 'numeric',
-                onChange: (event) => updateField('subagentCount', event.target.value),
-              }),
-            }),
           ),
         ),
       );
@@ -4543,7 +4627,7 @@ input.dsh-org-color {
           ),
           h('p', { className: 'dsh-org-onboard-text' },
             '创建后会内置六个默认角色：产品经理、前端开发、后端开发、UI 设计师、项目经理、运营。'
-            + '每个角色的职责、范围和权限都可以在「团队」标签页中随时重新定义。',
+            + '每个角色的职责、范围、Agent 预设和权限都可以在「团队」标签页中随时重新定义。',
           ),
           h('p', { className: 'dsh-org-onboard-text' },
             '组织以工作区为单位隔离：员工、群聊、任务与权限都只属于当前工作区。',
@@ -4591,6 +4675,7 @@ input.dsh-org-color {
       const [orgState, setOrgState] = useState(null);
       const [rawProject, setRawProject] = useState(null);
       const [rawCatalog, setRawCatalog] = useState(null);
+      const [rawAgentPresets, setRawAgentPresets] = useState(null);
       const [rawContext, setRawContext] = useState(null);
       const [loadedSessionId, setLoadedSessionId] = useState('');
       const [snapshotLoaded, setSnapshotLoaded] = useState(false);
@@ -4619,6 +4704,7 @@ input.dsh-org-color {
       const state = sameSession ? orgState : null;
       const project = sameSession ? rawProject : null;
       const permissionCatalog = sameSession ? rawCatalog : null;
+      const agentPresets = sameSession && Array.isArray(rawAgentPresets) ? rawAgentPresets : [];
       const permissionContext = sameSession ? rawContext : null;
       const currentJobs = sameSession ? jobs : [];
       const showLoading = hasSession && (loading || !sameSession);
@@ -4667,6 +4753,10 @@ input.dsh-org-color {
           setRawCatalog(normalizePermissionCatalog(data.permissionCatalog));
           applied = true;
         }
+        if (Object.prototype.hasOwnProperty.call(data, 'agentPresets')) {
+          setRawAgentPresets(normalizeAgentPresets(data.agentPresets));
+          applied = true;
+        }
         if (Object.prototype.hasOwnProperty.call(data, 'context')
           || (data.workspace && typeof data.workspace === 'object')) {
           const source = Object.assign(
@@ -4707,6 +4797,7 @@ input.dsh-org-color {
         setOrgState(null);
         setRawProject(null);
         setRawCatalog(null);
+        setRawAgentPresets(null);
         setRawContext(null);
         setJobs([]);
         setLoadedSessionId('');
@@ -5063,6 +5154,7 @@ input.dsh-org-color {
           employees,
           project,
           permissionCatalog,
+          agentPresets,
           onSaveTeam: saveTeam,
           onAddEmployee: () => setEmployeeModal({ employee: null }),
           onEditEmployee: (employee) => setEmployeeModal({ employee }),
@@ -5211,6 +5303,7 @@ input.dsh-org-color {
               team,
               project,
               permissionCatalog,
+              agentPresets,
               onClose: () => setEmployeeModal(null),
               onSave: saveEmployee,
             })

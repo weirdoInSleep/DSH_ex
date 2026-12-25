@@ -2,7 +2,7 @@
   "name": "@local/dsh-organization",
   "version": "1.0.0",
   "private": true,
-  "description": "AI 员工组织：团队架构、工作群聊与多 Agent 协作（Router–Worker）。",
+  "description": "AI 员工组织：团队架构、工作群聊、DSH 原生 Agent 预设与 Router–Worker 并行协作。",
   "type": "module",
   "exports": {
     ".": "./index.js",
