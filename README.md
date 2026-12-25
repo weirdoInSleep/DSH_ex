@@ -247,7 +247,7 @@ node --check client.js
 ```
 
 测试覆盖存储校验与树结构、OpenAI 兼容适配器、Router–Worker 编排、权限预设继承、
-`@所有人`、派活范围、watchdog、即时确认、异步委派、会话调度、默认 agent 预设
+`@所有人`、派活范围、watchdog、即时确认、异步委派、会话调度、员工 agent 预设
 挂载、项目隔离、项目注册表与旧数据迁移，以及宿主路由。
 修改 `client.js` 后需在 DSH Web 中重新加载插件（或刷新页面让 bundle 重新加载）
 才能看到界面变化。
